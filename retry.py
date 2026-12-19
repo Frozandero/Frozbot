@@ -203,8 +203,13 @@ def save_retry_record(
     context_string: str,
     tts: bool,
     media_parts: Optional[list],
+    tool_refs: Optional[dict] = None,
 ) -> bool:
-    """Persist all data needed to retry a failed ask request."""
+    """Persist all data needed to retry a failed ask request.
+
+    tool_refs maps the context's #n labels to message ids so a retry can
+    rebuild the Discord tools (discord_tools.DiscordToolbox).
+    """
     try:
         record_path = _retry_record_path(custom_id)
         if not record_path:
@@ -221,6 +226,7 @@ def save_retry_record(
             "context_string": context_string,
             "tts": bool(tts),
             "media_paths": media_paths,
+            "tool_refs": tool_refs or {},
             "created_at": int(time.time()),
         }
 

@@ -1,8 +1,15 @@
-"""Base LLM Provider interface for Frozbot."""
+"""Base LLM Provider interface for Frozbot.
+
+Every provider implements LLMProvider. Providers that speak OpenAI-style chat
+completions build on llm_providers.agent.ChatAgentProvider, which supplies the
+shared conversation loop (tools, model fallback, spend pause, logging) and asks
+each provider only for its transport hooks. Providers with their own SDK loop
+(Mistral) implement the same interface their own way.
+"""
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
-from typing import Optional, Tuple
+from dataclasses import dataclass, field
+from typing import Any, Optional, Protocol, Tuple, runtime_checkable
 
 
 @dataclass
@@ -27,10 +34,46 @@ class BinaryMediaPart:
     filename: Optional[str] = None
 
 
+@dataclass
+class ToolResult:
+    """What a tool hands back to the model: text, plus images for it to look at."""
+
+    text: str
+    images: list = field(default_factory=list)
+
+
+@runtime_checkable
+class Toolbox(Protocol):
+    """Request-scoped tools (such as Discord history) a provider can offer its model.
+
+    Defined here so providers depend only on this shape, not on Discord code;
+    discord_tools.DiscordToolbox is the implementation.
+    """
+
+    def definitions(self, *, images: bool) -> list[dict[str, Any]]:
+        """OpenAI-style function definitions; images=False drops image tools."""
+        ...
+
+    def instructions(self, *, images: bool) -> str:
+        """System-prompt text explaining when to use the tools."""
+        ...
+
+    def handles(self, name: str) -> bool:
+        ...
+
+    async def run(self, name: str, arguments: dict[str, Any]) -> ToolResult:
+        ...
+
+    def log_fields(self) -> dict[str, Any]:
+        ...
+
+
 class LLMProvider(ABC):
     """Base class for LLM providers."""
 
     provider_name = "unknown"
+    # Whether generate_response accepts a Toolbox (multi-turn context fetching).
+    supports_tools = False
 
     def supports_image_generation(self) -> bool:
         """Return whether this provider can generate images in the current config."""
@@ -47,6 +90,8 @@ class LLMProvider(ABC):
         context_string: str,
         media_parts: Optional[list] = None,
         request_id: Optional[str] = None,
+        *,
+        toolbox: Optional[Toolbox] = None,
     ) -> Tuple[Optional[str], TokenUsage]:
         """
         Generate a response from the LLM.
@@ -56,6 +101,8 @@ class LLMProvider(ABC):
             context_string: System context/instructions
             media_parts: Optional list of media (images, etc.)
             request_id: Optional queue/request identifier for logs
+            toolbox: Optional request-scoped tools; providers with
+                supports_tools = False ignore it
 
         Returns:
             Tuple of (response_text, token_usage) where response_text may be None if generation failed

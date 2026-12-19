@@ -2,9 +2,10 @@
 
 import datetime
 import logging
+import mimetypes
 import re
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import discord
 
@@ -28,6 +29,19 @@ class BuiltAskContext:
     processed_question: str
     context_string: str
     channel_summary: Optional[str] = None
+    # discord_tools.DiscordToolbox holding the #n labels used in context_string;
+    # None when TOOLS_DISCORD_ENABLE is off.
+    toolbox: Optional[Any] = None
+
+
+# Turns a context message dict into its #n label (DiscordToolbox.label_for).
+MessageLabeler = Callable[[dict], Optional[str]]
+
+
+def _line_prefix(message: dict, index: int, label: Optional[MessageLabeler]) -> str:
+    """'#7' when messages are labelled for the Discord tools, else '7.'."""
+    ref = label(message) if label else None
+    return ref or f"{index}."
 
 
 async def get_recent_channel_messages(
@@ -99,6 +113,8 @@ async def get_recent_channel_messages(
                     "attachments": len(message.attachments),
                     "embeds": len(message.embeds),
                     "embed_text": summarize_embed_text(message.embeds),
+                    "media": describe_message_media(message.attachments, message.embeds),
+                    "_message": message,
                 }
             )
     except Exception as e:
@@ -395,11 +411,14 @@ async def get_user_recent_messages(
                 )
                 messages.append(
                     {
+                        "id": getattr(message, "id", None),
                         "content": content,
                         "timestamp": message.created_at.strftime("%Y-%m-%d %H:%M"),
                         "attachments": len(message.attachments),
                         "embeds": len(message.embeds),
                         "embed_text": summarize_embed_text(message.embeds),
+                        "media": describe_message_media(message.attachments, message.embeds),
+                        "_message": message,
                     }
                 )
             if len(messages) >= limit:
@@ -556,6 +575,32 @@ async def process_mentions_in_question(
     return processed_question, mentioned_users_context
 
 
+def _new_toolbox(
+    channel: Any,
+    guild: Optional[discord.Guild],
+    bot_id: Optional[int],
+    question_message_id: Optional[int],
+) -> Optional[Any]:
+    """A DiscordToolbox for this request's channel, or None when tools are off."""
+    if not config.TOOLS_DISCORD_ENABLE or channel is None or not hasattr(channel, "history"):
+        return None
+    from discord_tools import DiscordToolbox
+
+    try:
+        from llm import get_llm_provider
+
+        provider = get_llm_provider()
+    except Exception:
+        provider = None
+    return DiscordToolbox(
+        channel,
+        guild=guild,
+        bot_user_id=bot_id,
+        question_message_id=question_message_id,
+        supports_media_type=provider.supports_media_type if provider else None,
+    )
+
+
 async def build_ask_context(
     client: discord.Client,
     user: discord.abc.User,
@@ -566,6 +611,8 @@ async def build_ask_context(
 ) -> BuiltAskContext:
     """Build shared context for slash-command and mention-based ask requests."""
     bot_id = client.user.id if client.user else None
+    toolbox = _new_toolbox(channel, guild, bot_id, getattr(source_message, "id", None))
+    label = toolbox.label_for if toolbox is not None else None
     recent_channel_messages, bot_recent_messages = await get_recent_channel_messages(
         channel,
         config.CHANNEL_CONTEXT_LAST,
@@ -659,7 +706,7 @@ async def build_ask_context(
     )
 
     channel_raw_context_str = format_channel_messages(
-        recent_channel_messages, config.CHANNEL_CONTEXT_LAST
+        recent_channel_messages, config.CHANNEL_CONTEXT_LAST, label
     )
     bot_previous_responses_str = format_bot_previous_responses(bot_recent_messages)
 
@@ -677,9 +724,9 @@ async def build_ask_context(
         emoji_names = await list_guild_emoji_names(guild)
 
     mentioned_users_str = format_mentioned_users_context(
-        mentioned_users_context, user_memories
+        mentioned_users_context, user_memories, label
     )
-    user_context_str = format_user_context(user_context, user_memories)
+    user_context_str = format_user_context(user_context, user_memories, label)
     additional_user_memories_str = format_additional_user_memories(
         user_refs,
         user_memories,
@@ -696,7 +743,7 @@ async def build_ask_context(
     replied_message_str = None
     if replied_context:
         replied_message_str = format_replied_message_context(
-            replied_context, user_memories
+            replied_context, user_memories, label
         )
 
     guild_member = getattr(guild, "me", None) if guild else None
@@ -726,6 +773,7 @@ async def build_ask_context(
         processed_question=processed_question,
         context_string=context_string,
         channel_summary=channel_summary_str,
+        toolbox=toolbox,
     )
 
 
@@ -764,7 +812,9 @@ def build_user_context(user: discord.abc.User) -> dict:
 
 
 def format_mentioned_users_context(
-    mentioned_users_context: list, user_memories: dict
+    mentioned_users_context: list,
+    user_memories: dict,
+    label: Optional[MessageLabeler] = None,
 ) -> str:
     """Format mentioned users context into a string."""
     if not mentioned_users_context:
@@ -804,7 +854,7 @@ def format_mentioned_users_context(
                 if "recent_messages" in user_data and user_data["recent_messages"]:
                     user_info_parts.append(f"  Recent Messages ({_RECENT_MESSAGES_SCOPE}):")
                     for i, msg in enumerate(user_data["recent_messages"], 1):
-                        msg_info = f"    {i}. [{msg['timestamp']}] {msg['content']}"
+                        msg_info = f"    {_line_prefix(msg, i, label)} [{msg['timestamp']}] {msg['content']}"
                         msg_info += format_message_extras(msg)
                         user_info_parts.append(msg_info)
                 else:
@@ -835,7 +885,11 @@ def format_mentioned_users_context(
         return ", ".join(mentioned_users_context)
 
 
-def format_user_context(user_context: dict, user_memories: dict) -> str:
+def format_user_context(
+    user_context: dict,
+    user_memories: dict,
+    label: Optional[MessageLabeler] = None,
+) -> str:
     """Format user context into a string."""
     if not user_context:
         return "Unknown"
@@ -864,7 +918,7 @@ def format_user_context(user_context: dict, user_memories: dict) -> str:
     if "recent_messages" in user_context and user_context["recent_messages"]:
         user_info_parts.append(f"Recent Messages ({_RECENT_MESSAGES_SCOPE}):")
         for i, msg in enumerate(user_context["recent_messages"], 1):
-            msg_info = f"  {i}. [{msg['timestamp']}] {msg['content']}"
+            msg_info = f"  {_line_prefix(msg, i, label)} [{msg['timestamp']}] {msg['content']}"
             msg_info += format_message_extras(msg)
             user_info_parts.append(msg_info)
     else:
@@ -910,7 +964,9 @@ def format_additional_user_memories(
     return "\n".join(parts) if parts else "None"
 
 
-def format_channel_messages(messages: list, limit: int) -> str:
+def format_channel_messages(
+    messages: list, limit: int, label: Optional[MessageLabeler] = None
+) -> str:
     """Format channel messages into a string."""
     if not messages:
         return "None"
@@ -924,7 +980,7 @@ def format_channel_messages(messages: list, limit: int) -> str:
             author += f" (@{username})"
         if author_id is not None:
             author += f" [id:{author_id}]"
-        msg_info = f"{i}. [{msg['timestamp']}] {author}: {msg['content']}"
+        msg_info = f"{_line_prefix(msg, i, label)} [{msg['timestamp']}] {author}: {msg['content']}"
         msg_info += format_message_extras(msg)
         formatted.append(msg_info)
     return "\n".join(formatted)
@@ -986,15 +1042,49 @@ def summarize_embed_text(
     return " ".join(pieces)
 
 
+def describe_message_media(attachments: list, embeds: list) -> str:
+    """'+1 image, +1 GIF' for a message's attachments and media embeds.
+
+    Tells the model what view_media could show, without sending the media.
+    """
+    counts: dict[str, int] = {}
+    for attachment in attachments or []:
+        content_type = (
+            getattr(attachment, "content_type", None)
+            or mimetypes.guess_type(str(getattr(attachment, "filename", "") or ""))[0]
+            or ""
+        ).split(";", 1)[0].strip().lower()
+        if content_type == "image/gif":
+            kind = "GIF"
+        elif content_type.startswith(("image/", "video/", "audio/")):
+            kind = content_type.split("/", 1)[0]
+        else:
+            kind = "file"
+        counts[kind] = counts.get(kind, 0) + 1
+    for embed in embeds or []:
+        embed_type = getattr(embed, "type", None)
+        kind = {"gifv": "GIF", "image": "image link", "video": "video link"}.get(embed_type or "")
+        if kind is None and embed_type == "rich" and getattr(getattr(embed, "image", None), "url", None):
+            kind = "embedded image"
+        if kind:
+            counts[kind] = counts.get(kind, 0) + 1
+    return ", ".join(
+        f"+{count} {kind}{'s' if count > 1 else ''}" for kind, count in counts.items()
+    )
+
+
 def format_message_extras(message: dict) -> str:
-    """Suffix for a context line: attachment count, then embed text (or count)."""
+    """Suffix for a context line: media kinds (or attachment count), then embed text."""
     suffix = ""
-    if message.get("attachments", 0) > 0:
+    media = message.get("media")
+    if media:
+        suffix += f" ({media})"
+    elif message.get("attachments", 0) > 0:
         suffix += f" (+{message['attachments']} attachments)"
     embed_text = message.get("embed_text")
     if embed_text:
         suffix += f" {embed_text}"
-    elif message.get("embeds", 0) > 0:
+    elif message.get("embeds", 0) > 0 and not media:
         suffix += f" (+{message['embeds']} embeds)"
     return suffix
 
@@ -1056,6 +1146,9 @@ async def fetch_replied_message_context(
             {
                 "attachments": len(replied_message.attachments),
                 "embeds": len(replied_message.embeds),
+                "media": describe_message_media(
+                    replied_message.attachments, replied_message.embeds
+                ),
                 "embed_text": summarize_embed_text(
                     replied_message.embeds,
                     max_chars=FOCUS_EMBED_TEXT_CHARS,
@@ -1080,6 +1173,7 @@ async def fetch_replied_message_context(
         return {
             "message": message_info,
             "message_id": replied_message.id,
+            "message_obj": replied_message,
             "author_context": author_context,
             "author_id": replied_message.author.id,
         }
@@ -1096,14 +1190,21 @@ async def fetch_replied_message_context(
 
 
 def format_replied_message_context(
-    replied_context: Optional[dict], user_memories: dict
+    replied_context: Optional[dict],
+    user_memories: dict,
+    label: Optional[MessageLabeler] = None,
 ) -> str:
     """Format replied-to message context into a string."""
     if not replied_context:
         return "None"
 
     parts = []
-    parts.append(f"Message: {replied_context['message']}")
+    ref = (
+        label({"id": replied_context.get("message_id"), "_message": replied_context.get("message_obj")})
+        if label
+        else None
+    )
+    parts.append(f"Message: {ref + ' ' if ref else ''}{replied_context['message']}")
 
     # Format author context
     author_context = replied_context.get("author_context", {})
@@ -1130,7 +1231,7 @@ def format_replied_message_context(
             for i, msg in enumerate(
                 author_context["recent_messages"][:3], 1
             ):  # Limit to 3 most recent
-                msg_info = f"    {i}. [{msg['timestamp']}] {msg['content']}"
+                msg_info = f"    {_line_prefix(msg, i, label)} [{msg['timestamp']}] {msg['content']}"
                 msg_info += format_message_extras(msg)
                 parts.append(msg_info)
 

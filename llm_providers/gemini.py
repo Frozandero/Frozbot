@@ -163,6 +163,8 @@ class GeminiProvider(LLMProvider):
         context_string: str,
         media_parts: Optional[list] = None,
         request_id: Optional[str] = None,
+        *,
+        toolbox=None,  # not supported: supports_tools is False
     ) -> Tuple[Optional[str], TokenUsage]:
         """
         Generate a response using Gemini with model fallback.

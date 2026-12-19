@@ -146,6 +146,15 @@ LINK_EMBED_WAIT_SECONDS: float = float(os.getenv("LINK_EMBED_WAIT_SECONDS", "3")
 # (vision models bill by resolution; 1024 keeps screenshot text readable).
 # 0 disables downscaling.
 MAX_IMAGE_INPUT_SIDE: int = int(os.getenv("MAX_IMAGE_INPUT_SIDE", "1024"))
+
+# Multi-turn Discord tools (discord_tools.py): the model may view a labelled
+# message's images, read older history, search the channel and look up members.
+# TOOLS_MAX_ROUNDS (model calls per request, read by llm_providers) defaults to 5.
+TOOLS_DISCORD_ENABLE: bool = os.getenv("TOOLS_DISCORD_ENABLE", "true").lower() == "true"
+TOOLS_MAX_CALLS: int = int(os.getenv("TOOLS_MAX_CALLS", "8"))
+TOOLS_MAX_IMAGES: int = int(os.getenv("TOOLS_MAX_IMAGES", "4"))
+TOOLS_READ_MAX_MESSAGES: int = int(os.getenv("TOOLS_READ_MAX_MESSAGES", "20"))
+TOOLS_SEARCH_SCAN_MESSAGES: int = int(os.getenv("TOOLS_SEARCH_SCAN_MESSAGES", "500"))
 ALLOWED_IMAGE_FORMATS: str = os.getenv("ALLOWED_IMAGE_FORMATS", "JPEG,PNG,WEBP,GIF")
 MAX_AUDIO_ATTACHMENT_BYTES: int = int(
     os.getenv("MAX_AUDIO_ATTACHMENT_BYTES", str(20 * 1024 * 1024))

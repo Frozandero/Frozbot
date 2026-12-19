@@ -41,6 +41,7 @@ async def generate_response_with_llm(
     context_string: str,
     media_parts: Optional[list],
     request_id: Optional[str] = None,
+    toolbox=None,
 ) -> Tuple[Optional[str], TokenUsage]:
     """
     Generate a response using the configured LLM provider.
@@ -49,6 +50,8 @@ async def generate_response_with_llm(
         question: The user's question
         context_string: System context/instructions
         media_parts: Optional list of media (images, etc.)
+        toolbox: Optional request tools (discord_tools.DiscordToolbox), passed to
+            providers that support tools
 
     Returns:
         Tuple of (response_text, token_usage) where response_text may be None if generation failed
@@ -57,8 +60,14 @@ async def generate_response_with_llm(
     if not provider:
         return None, TokenUsage()
 
+    from llm_providers.chain import tool_kwargs
+
     return await provider.generate_response(
-        question, context_string, media_parts, request_id=request_id
+        question,
+        context_string,
+        media_parts,
+        request_id=request_id,
+        **tool_kwargs(provider, toolbox),
     )
 
 

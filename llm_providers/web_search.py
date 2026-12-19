@@ -16,8 +16,15 @@ from .base import TokenUsage
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
 
-MAX_TOOL_ROUNDS = 4
 MAX_SEARCHES = 3
+
+
+def max_tool_rounds() -> int:
+    """Model calls per request, the last one without tools (TOOLS_MAX_ROUNDS, default 5)."""
+    try:
+        return max(1, int(os.getenv("TOOLS_MAX_ROUNDS", "5")))
+    except ValueError:
+        return 5
 
 WEB_SEARCH_TOOL = {
     "type": "function",
@@ -171,6 +178,10 @@ class SearchSession:
             result = await self._run(function.get("name"), query)
             messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": result})
         return messages
+
+    async def run_search(self, query: str) -> str:
+        """Run one web_search call and return the text for the model."""
+        return await self._run("web_search", query)
 
     async def _run(self, name: Optional[str], query: str) -> str:
         if name != "web_search" or not query:

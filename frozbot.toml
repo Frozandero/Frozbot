@@ -78,3 +78,20 @@ text_models = [
   "codestral-latest",
 ]
 web_search_enable = true
+
+[tools]
+# Multi-turn Discord tools (discord_tools.py): context messages are labelled #n
+# and the model may call view_media (a message's images/GIFs), read_messages
+# (older history), search_messages (keyword/author search) and user_messages
+# (a member's profile and recent messages). Read-only, current channel only.
+discord_enable = true
+# Model calls per request; the last one gets no tools. Each extra round
+# re-sends the conversation (~4k tokens).
+max_rounds = 5
+# Discord tool calls and view_media images per request.
+max_calls = 8
+max_images = 4
+read_max_messages = 20
+# Messages scanned by search_messages/user_messages. 500 took ~2.5 s in a busy
+# channel (about a day of history); 2000 took ~21 s because of rate limits.
+search_scan_messages = 500

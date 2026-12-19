@@ -224,6 +224,9 @@ class _MistralAgentError(RuntimeError):
 class MistralProvider(LLMProvider):
     """Mistral AI provider implementation."""
 
+    # Takes a toolbox; runs Discord text tools through its own SDK loop.
+    supports_tools = True
+
     provider_name = "mistral"
 
     def __init__(
@@ -301,7 +304,7 @@ class MistralProvider(LLMProvider):
         except Exception:
             return None
 
-    async def _run_agent(self, model, question, context_string, media_parts, request_id, allow_search, search_cache=None):
+    async def _run_agent(self, model, question, context_string, media_parts, request_id, allow_search, search_cache=None, toolbox=None):
         # Import only when Mistral is used; other providers do not require this SDK.
         from mistralai import agents
 
@@ -388,14 +391,21 @@ class MistralProvider(LLMProvider):
                 + "\n\n".join(evidence + "\nSources:\n" + "\n".join(urls) for evidence, urls in search_cache.values())
                 + "\nEND UNTRUSTED WEB EVIDENCE"
             )
-        from .mistral_tools import search_callback, usage_callback, web_search, UsageHook
+        from .mistral_tools import (
+            DISCORD_TEXT_TOOLS, UsageHook, search_callback, toolbox_var, usage_callback, web_search,
+        )
 
+        tools = [web_search] if allow_search else []
+        if toolbox is not None:
+            # Text tools only: Mistral tools cannot hand images back to the model.
+            tools += DISCORD_TEXT_TOOLS
+            instructions += toolbox.instructions(images=False)
         agent = agents.Agent(
             model=model, name="frozbot", instructions=instructions, temperature=0.9,
             completion={"type": "mistral", "model": model, "api_key_env_var": "MISTRAL_API_KEY",
                         "api_timeout": self.timeout_seconds,
                         "retry": {"max_attempts": 3, "retry_after_max_wait_seconds": 3}},
-            tools=[web_search] if allow_search else [], hooks=[UsageHook()], max_iterations=6,
+            tools=tools, hooks=[UsageHook()], max_iterations=6,
             builtins=agents.Builtins.none(),
         )
         content = _build_user_content(question, media_parts)
@@ -408,6 +418,7 @@ class MistralProvider(LLMProvider):
         # A local SDK turn can outlive a cancelled await; always end its session.
         callback_token = search_callback.set(search)
         usage_token = usage_callback.set(track_usage)
+        toolbox_token = toolbox_var.set(toolbox)
         session = None
         try:
             session = await agent.start_session()
@@ -422,11 +433,13 @@ class MistralProvider(LLMProvider):
             finally:
                 search_callback.reset(callback_token)
                 usage_callback.reset(usage_token)
+                toolbox_var.reset(toolbox_token)
         logger.info("provider_agent_completed", extra={
             "request_id": request_id, "provider": self.provider_name, "model": model,
             "search_used": search_successes > 0 or reused_searches > 0, "search_calls": search_calls,
             "reused_searches": reused_searches,
             "search_successes": search_successes, "source_count": len(sources),
+            **(toolbox.log_fields() if toolbox is not None else {}),
         })
         return text, usage
 
@@ -438,9 +451,13 @@ class MistralProvider(LLMProvider):
         request_id: Optional[str] = None,
         *,
         allow_search: Optional[bool] = None,
+        toolbox=None,
     ) -> Tuple[Optional[str], TokenUsage]:
         """
         Generate a response using the Mistral Agents SDK.
+
+        Implements the shared LLMProvider interface its own way: the SDK runs
+        the tool loop locally, with web_search and the Discord text tools.
 
         Args:
             question: The user's question.
@@ -479,6 +496,7 @@ class MistralProvider(LLMProvider):
                         model_name, question, context_string, media_parts, request_id,
                         self.web_search_enabled if allow_search is None else allow_search,
                         search_cache,
+                        toolbox,
                     ),
                     timeout=self.timeout_seconds,
                 )

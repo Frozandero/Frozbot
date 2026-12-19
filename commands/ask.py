@@ -188,6 +188,7 @@ def setup_ask_commands(tree: app_commands.CommandTree, client: discord.Client):
             priority=1 if config.is_owner(user_id) else 0,
             media_parts=media_parts or None,
             tts=tts if tts else False,
+            toolbox=built_context.toolbox,
         )
 
         logger.info(

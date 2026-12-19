@@ -10,10 +10,17 @@ from typing import Optional, Tuple
 
 from PIL import Image
 
-from .base import BinaryMediaPart, LLMProvider, TokenUsage
+from .base import BinaryMediaPart, LLMProvider, TokenUsage, Toolbox
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
+
+
+def tool_kwargs(provider: LLMProvider, toolbox: Optional[Toolbox]) -> dict:
+    """generate_response kwargs: the toolbox only for providers that take one."""
+    if toolbox is not None and getattr(provider, "supports_tools", False):
+        return {"toolbox": toolbox}
+    return {}
 
 
 def _media_types(media_parts: Optional[list]) -> list[str]:
@@ -28,6 +35,9 @@ def _media_types(media_parts: Optional[list]) -> list[str]:
 
 class ProviderChain(LLMProvider):
     """Try providers in order until one returns a result."""
+
+    # Accepts a toolbox and hands it to the providers that support tools.
+    supports_tools = True
 
     def __init__(
         self,
@@ -75,6 +85,8 @@ class ProviderChain(LLMProvider):
         context_string: str,
         media_parts: Optional[list] = None,
         request_id: Optional[str] = None,
+        *,
+        toolbox: Optional[Toolbox] = None,
     ) -> Tuple[Optional[str], TokenUsage]:
         media_types = _media_types(media_parts)
         candidates = [
@@ -84,7 +96,11 @@ class ProviderChain(LLMProvider):
         for index, provider in enumerate(candidates):
             try:
                 text, usage = await provider.generate_response(
-                    question, context_string, media_parts, request_id=request_id
+                    question,
+                    context_string,
+                    media_parts,
+                    request_id=request_id,
+                    **tool_kwargs(provider, toolbox),
                 )
             except Exception as exc:
                 logger.error(

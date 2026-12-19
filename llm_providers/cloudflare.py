@@ -6,31 +6,20 @@ chain (LLM_FALLBACK_PROVIDERS) moves on to the next provider. After the free dai
 Neuron allocation is used up, Cloudflare is skipped until the 00:00 UTC reset.
 """
 
-import asyncio
 import base64
 import io
 import json
 import logging
 import os
 import re
-from datetime import datetime, timezone
 from typing import Any, Optional, Tuple
 
 from PIL import Image
 
-from logging_utils import context_log_fields, text_log_fields, token_usage_log_fields
-
-from .base import LLMProvider, TokenUsage
+from .agent import ChatAgentProvider, ModelTurn
+from .base import TokenUsage
 from .spend_pause import SpendPause
-from .web_search import (
-    MAX_TOOL_ROUNDS,
-    WEB_SEARCH_TOOL,
-    SearchSession,
-    mistral_hosted_search,
-    normalize_tool_calls,
-    search_enabled,
-    system_instructions,
-)
+from .web_search import normalize_tool_calls, search_enabled
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
@@ -143,7 +132,7 @@ def _error_from_body(status_code: int, body: object) -> CloudflareAPIError:
     return CloudflareAPIError(status_code, message, code)
 
 
-class CloudflareProvider(LLMProvider):
+class CloudflareProvider(ChatAgentProvider):
     """Cloudflare Workers AI provider (Qwen 3.8 27B by default)."""
 
     provider_name = "cloudflare"
@@ -233,175 +222,56 @@ class CloudflareProvider(LLMProvider):
             return {"chat_template_kwargs": {"enable_thinking": False}}
         return {}
 
-    async def _web_search(self, query: str, request_id: Optional[str]) -> tuple[str, list[str], TokenUsage]:
-        return await mistral_hosted_search(query, self.timeout_seconds)
+    # -- ChatAgentProvider hooks ---------------------------------------------
 
-    # -- generation -------------------------------------------------------
+    def _model_attempts(self, media_parts: Optional[list]) -> list[list[str]]:
+        # Workers AI takes one model per request; fall back client-side.
+        return [[model] for model in self.text_models]
 
-    async def _run_model(
+    def _image_part(self, image: Image.Image) -> dict:
+        return _image_to_content(image)
+
+    def _failure_log_fields(self, exc: BaseException) -> dict:
+        return {
+            "status_code": getattr(exc, "status_code", None),
+            "error_code": getattr(exc, "error_code", None),
+        }
+
+    def _completion_log_fields(self, models: list[str]) -> dict:
+        return {"reasoning_effort": self.reasoning_effort if models[0] == QWEN_MODEL else None}
+
+    async def _send(
         self,
-        model: str,
-        question: str,
-        context_string: str,
-        media_parts: Optional[list],
-        request_id: Optional[str],
-        allow_search: bool,
-        search_cache: dict,
-    ) -> Tuple[Optional[str], TokenUsage]:
-        usage = TokenUsage()
-        reasoning_tokens = 0
-        session = SearchSession(self._web_search, self.provider_name, request_id, search_cache)
-        messages: list[dict] = [
-            {
-                "role": "system",
-                "content": system_instructions(
-                    context_string, allow_search, search_cache,
-                    datetime.now(timezone.utc).date().isoformat(),
-                ),
-            },
-            {"role": "user", "content": _build_user_content(question, media_parts)},
-        ]
-
-        text: Optional[str] = None
-        for round_number in range(MAX_TOOL_ROUNDS):
-            offer_tools = allow_search and round_number < MAX_TOOL_ROUNDS - 1
-            payload = {
-                "model": model,
-                "messages": messages,
-                "temperature": 0.9,
-                "max_completion_tokens": self.max_completion_tokens,
-                **self._model_options(model),
-            }
-            if offer_tools:
-                payload["tools"] = [WEB_SEARCH_TOOL]
-                payload["tool_choice"] = "auto"
-            response = await self._chat(payload, self.timeout_seconds)
-            round_usage, round_reasoning = _usage_from_response(response)
-            usage.input_tokens += round_usage.input_tokens
-            usage.output_tokens += round_usage.output_tokens
-            reasoning_tokens += round_reasoning
-
-            choices = response.get("choices") or []
-            message = (choices[0].get("message") if choices else None) or {}
-            tool_calls = normalize_tool_calls(message.get("tool_calls"))
-            if not tool_calls or not offer_tools:
-                text = _clean_text(message.get("content"))
-                break
-            messages.append(
-                {"role": "assistant", "content": message.get("content") or "", "tool_calls": tool_calls}
-            )
-            messages.extend(await session.tool_messages(tool_calls))
-
-        logger.info(
-            "provider_agent_completed",
-            extra={
-                "request_id": request_id,
-                "provider": self.provider_name,
-                "model": model,
-                "reasoning_effort": self.reasoning_effort if model == QWEN_MODEL else None,
-                "reasoning_tokens": reasoning_tokens,
-                **session.log_fields(),
-            },
-        )
-        return text, usage
-
-    async def generate_response(
-        self,
-        question: str,
-        context_string: str,
-        media_parts: Optional[list] = None,
-        request_id: Optional[str] = None,
+        models: list[str],
+        messages: list[dict],
         *,
-        allow_search: Optional[bool] = None,
-    ) -> Tuple[Optional[str], TokenUsage]:
-        search_allowed = self.web_search_enabled if allow_search is None else allow_search
-        if self.pause.active():
-            logger.info(
-                "provider_skipped_spend_limit",
-                extra={
-                    "request_id": request_id,
-                    "provider": self.provider_name,
-                    "paused_until": self.pause.until.isoformat() if self.pause.until else None,
-                },
-            )
-            return None, TokenUsage()
-        if not self.is_available():
-            return None, TokenUsage()
-
-        search_cache: dict = {}
-        for attempt, model in enumerate(self.text_models, 1):
-            logger.info(
-                "provider_model_attempt",
-                extra={
-                    "request_id": request_id,
-                    "provider": self.provider_name,
-                    "model": model,
-                    "operation": "generate_response",
-                    "model_attempt": attempt,
-                    "model_count": len(self.text_models),
-                    "media_parts": len(media_parts or []),
-                    **text_log_fields("question", question),
-                    **context_log_fields(context_string),
-                },
-            )
-            try:
-                text, usage = await self._run_model(
-                    model, question, context_string, media_parts, request_id,
-                    search_allowed, search_cache,
-                )
-            except asyncio.TimeoutError:
-                logger.warning(
-                    "provider_model_timeout",
-                    extra={"request_id": request_id, "provider": self.provider_name, "model": model},
-                )
-                continue
-            except Exception as exc:
-                logger.error(
-                    "provider_model_failed",
-                    extra={
-                        "request_id": request_id,
-                        "provider": self.provider_name,
-                        "model": model,
-                        "status_code": getattr(exc, "status_code", None),
-                        "error_code": getattr(exc, "error_code", None),
-                        "error_type": type(exc).__name__,
-                        "error_message": str(exc)[:300],
-                    },
-                )
-                if self._note_failure(exc, request_id):
-                    break
-                continue
-
-            logger.info(
-                "provider_model_token_usage",
-                extra={
-                    "request_id": request_id,
-                    "provider": self.provider_name,
-                    "model": model,
-                    **token_usage_log_fields(usage),
-                },
-            )
-            if text:
-                logger.info(
-                    "provider_model_succeeded",
-                    extra={"request_id": request_id, "provider": self.provider_name, "model": model},
-                )
-                return text, usage
-            logger.warning(
-                "provider_model_missing_response_text",
-                extra={"request_id": request_id, "provider": self.provider_name, "model": model},
-            )
-
-        logger.error(
-            "provider_all_models_failed",
-            extra={
-                "request_id": request_id,
-                "provider": self.provider_name,
-                "model_count": len(self.text_models),
-                **text_log_fields("question", question),
-            },
+        tools: Optional[list[dict]],
+        temperature: float,
+        max_tokens: Optional[int],
+    ) -> ModelTurn:
+        model = models[0]
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_completion_tokens": max_tokens or self.max_completion_tokens,
+            **self._model_options(model),
+        }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        response = await self._chat(payload, self.timeout_seconds)
+        usage, reasoning_tokens = _usage_from_response(response)
+        choices = response.get("choices") or []
+        message = (choices[0].get("message") if choices else None) or {}
+        return ModelTurn(
+            text=_clean_text(message.get("content")),
+            tool_calls=normalize_tool_calls(message.get("tool_calls")),
+            assistant_content=message.get("content") or "",
+            usage=usage,
+            model=model,
+            reasoning_tokens=reasoning_tokens,
         )
-        return None, TokenUsage()
 
     async def summarize_messages(
         self, serialized_messages: str, request_id: Optional[str] = None

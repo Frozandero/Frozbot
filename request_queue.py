@@ -10,7 +10,7 @@ import math
 import uuid
 from dataclasses import dataclass
 from enum import Enum
-from typing import Optional
+from typing import Any, Optional
 
 import discord
 from PIL import Image
@@ -59,6 +59,8 @@ class QueuedRequest:
     media_parts: Optional[list] = None
     tts: bool = False
     message: Optional[discord.Message] = None  # For message-based requests (mentions)
+    # discord_tools.DiscordToolbox: lets the model fetch more Discord context.
+    toolbox: Optional[Any] = None
     position_at_enqueue: int = 0
     estimated_wait_seconds_at_enqueue: int = 0
 
@@ -391,6 +393,7 @@ async def add_request_to_queue(
     priority: int = 0,
     media_parts: Optional[list] = None,
     tts: bool = False,
+    toolbox: Optional[Any] = None,
 ) -> str:
     """Add a request to the queue and start the processor if needed."""
     request_id = str(uuid.uuid4())
@@ -406,6 +409,7 @@ async def add_request_to_queue(
         priority=priority,
         media_parts=media_parts,
         tts=tts,
+        toolbox=toolbox,
     )
 
     _PENDING_REQUESTS[request_id] = request
@@ -439,6 +443,7 @@ async def add_message_request_to_queue(
     user_id: int,
     priority: int = 0,
     media_parts: Optional[list] = None,
+    toolbox: Optional[Any] = None,
 ) -> str:
     """Add a message-based request to the queue (for mention-based replies)."""
     request_id = str(uuid.uuid4())
@@ -455,6 +460,7 @@ async def add_message_request_to_queue(
         media_parts=media_parts,
         tts=False,
         message=message,
+        toolbox=toolbox,
     )
 
     _PENDING_REQUESTS[request_id] = request
@@ -501,6 +507,7 @@ async def _create_retry_button_and_schedule_expiry(
             context_string=request.context_string,
             tts=request.tts,
             media_parts=request.media_parts,
+            tool_refs=request.toolbox.ref_map() if request.toolbox is not None else None,
         )
     except Exception:
         pass
@@ -585,6 +592,7 @@ async def process_ask_request(request: QueuedRequest) -> None:
                 request.context_string,
                 request.media_parts,
                 request_id=request.request_id,
+                toolbox=request.toolbox,
             ),
             timeout=config.ASK_REQUEST_TIMEOUT_SECONDS,
         )
@@ -807,6 +815,7 @@ async def process_retry_request(request: QueuedRequest) -> None:
                 request.context_string,
                 request.media_parts,
                 request_id=request.request_id,
+                toolbox=request.toolbox,
             ),
             timeout=config.ASK_REQUEST_TIMEOUT_SECONDS,
         )

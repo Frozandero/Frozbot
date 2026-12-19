@@ -19,18 +19,11 @@ except ImportError:
     _OpenRouterClient = None
     OPENROUTER_SDK_AVAILABLE = False
 
-from .base import BinaryMediaPart, LLMProvider, TokenUsage
+from .agent import ChatAgentProvider, ModelTurn
+from .base import BinaryMediaPart, TokenUsage
 from .spend_pause import SpendPause, parse_reset_time
-from .web_search import (
-    MAX_TOOL_ROUNDS,
-    WEB_SEARCH_TOOL,
-    SearchSession,
-    mistral_hosted_search,
-    normalize_tool_calls,
-    search_enabled,
-    system_instructions,
-)
-from logging_utils import context_log_fields, text_log_fields, token_usage_log_fields
+from .web_search import normalize_tool_calls, search_enabled
+from logging_utils import text_log_fields
 
 logger = logging.getLogger(__name__)
 
@@ -326,7 +319,7 @@ def _error_metadata(exc: BaseException) -> dict:
     return metadata if isinstance(metadata, dict) else {}
 
 
-class OpenRouterProvider(LLMProvider):
+class OpenRouterProvider(ChatAgentProvider):
     """OpenRouter provider with text, image, audio, and video input support."""
 
     provider_name = "openrouter"
@@ -451,125 +444,9 @@ class OpenRouterProvider(LLMProvider):
                 datetime.now(timezone.utc) + timedelta(hours=1), str(source), request_id
             )
 
-    async def _complete(
-        self,
-        models: list[str],
-        context_string: str,
-        user_content: object,
-        request_id: Optional[str],
-        *,
-        allow_search: bool,
-        temperature: float,
-        max_tokens: Optional[int],
-    ) -> tuple[Optional[str], TokenUsage, Optional[str], Optional[float]]:
-        """Run one chat request, with web_search tool rounds when allowed."""
-        usage = TokenUsage()
-        cost: Optional[float] = None
-        session = SearchSession(
-            lambda query, rid: mistral_hosted_search(query, self.timeout_seconds),
-            self.provider_name,
-            request_id,
-        )
-        system = (
-            system_instructions(
-                context_string, True, session.cache, datetime.now(timezone.utc).date().isoformat()
-            )
-            if allow_search
-            else context_string
-        )
-        messages: list[dict] = [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user_content},
-        ]
-        actual_model: Optional[str] = None
-        # The SDK drops the response's "provider" field; generation ids can be
-        # looked up at /api/v1/generation to see which endpoint served a call.
-        generation_ids: list[str] = []
-        text: Optional[str] = None
-        for round_number in range(MAX_TOOL_ROUNDS):
-            offer_tools = allow_search and round_number < MAX_TOOL_ROUNDS - 1
-            request_args: dict[str, object] = {
-                **_model_request_args(models),
-                "messages": messages,
-                "stream": False,
-                "temperature": temperature,
-                "timeout_ms": max(1, int(self.timeout_seconds * 1000)),
-            }
-            if self.provider_preferences:
-                request_args["provider"] = self.provider_preferences
-            if self.reasoning_effort:
-                request_args["reasoning"] = {"effort": self.reasoning_effort}
-            if max_tokens:
-                request_args["max_tokens"] = max_tokens
-            if offer_tools:
-                request_args["tools"] = [WEB_SEARCH_TOOL]
-                request_args["tool_choice"] = "auto"
+    # -- ChatAgentProvider hooks ---------------------------------------------
 
-            response = await self._get_client().chat.send_async(**request_args)
-            round_usage = _extract_token_usage(response)
-            usage.input_tokens += round_usage.input_tokens
-            usage.output_tokens += round_usage.output_tokens
-            response_usage = _get_value(response, "usage")
-            round_cost = _get_value(response_usage, "cost") if response_usage is not None else None
-            if isinstance(round_cost, (int, float)):
-                cost = (cost or 0.0) + round_cost
-            actual_model = _get_value(response, "model") or actual_model
-            generation_id = _get_value(response, "id")
-            if generation_id:
-                generation_ids.append(str(generation_id))
-
-            choices = _get_value(response, "choices") or []
-            message = _get_value(choices[0], "message") if choices else None
-            tool_calls = normalize_tool_calls(_get_value(message, "tool_calls")) if message else []
-            if not tool_calls or not offer_tools:
-                text = _extract_response_text(response)
-                break
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": _content_to_text(_get_value(message, "content")) or "",
-                    "tool_calls": tool_calls,
-                }
-            )
-            messages.extend(await session.tool_messages(tool_calls))
-
-        logger.info(
-            "provider_agent_completed",
-            extra={
-                "request_id": request_id,
-                "provider": self.provider_name,
-                "model": actual_model,
-                "generation_ids": generation_ids,
-                "cost_usd": cost,
-                **session.log_fields(),
-            },
-        )
-        return text, usage, actual_model, cost
-
-    async def generate_response(
-        self,
-        question: str,
-        context_string: str,
-        media_parts: Optional[list] = None,
-        request_id: Optional[str] = None,
-        *,
-        allow_search: Optional[bool] = None,
-        temperature: float = 0.9,
-        max_tokens: Optional[int] = None,
-    ) -> Tuple[Optional[str], TokenUsage]:
-        if not self.is_available():
-            return None, TokenUsage()
-        if self.pause.active():
-            logger.info(
-                "provider_skipped_spend_limit",
-                extra={
-                    "request_id": request_id,
-                    "provider": self.provider_name,
-                    "paused_until": self.pause.until.isoformat() if self.pause.until else None,
-                },
-            )
-            return None, TokenUsage()
-
+    def _model_attempts(self, media_parts: Optional[list]) -> list[list[str]]:
         has_audio = any(
             isinstance(part, BinaryMediaPart)
             and part.mime_type.lower().startswith("audio/")
@@ -581,101 +458,76 @@ class OpenRouterProvider(LLMProvider):
             models = self.multimodal_models
         else:
             models = self.text_models
-        if not models:
-            logger.error(
-                "provider_models_missing",
-                extra={
-                    "request_id": request_id,
-                    "provider": self.provider_name,
-                    "operation": "generate_response",
-                    "media_parts": len(media_parts or []),
-                },
-            )
-            return None, TokenUsage()
+        # One request: OpenRouter falls back through the list server-side.
+        return [list(models)] if models else []
 
-        search_allowed = self.web_search_enabled if allow_search is None else allow_search
-        try:
-            logger.info(
-                "provider_model_attempt",
-                extra={
-                    "request_id": request_id,
-                    "provider": self.provider_name,
-                    "models": models,
-                    "operation": "generate_response",
-                    "media_parts": len(media_parts or []),
-                    **text_log_fields("question", question),
-                    **context_log_fields(context_string),
-                },
-            )
-            response_text, token_usage, actual_model, cost = await self._complete(
-                models,
-                context_string,
-                _build_user_content(question, media_parts),
-                request_id,
-                allow_search=search_allowed,
-                temperature=temperature,
-                max_tokens=max_tokens or self.max_tokens,
-            )
-            usage_fields: dict[str, object] = token_usage_log_fields(token_usage)
-            if cost is not None:
-                usage_fields["cost_usd"] = cost
-            logger.info(
-                "provider_model_token_usage",
-                extra={
-                    "request_id": request_id,
-                    "provider": self.provider_name,
-                    "model": actual_model,
-                    **usage_fields,
-                },
-            )
-            if response_text:
-                logger.info(
-                    "provider_model_succeeded",
-                    extra={
-                        "request_id": request_id,
-                        "provider": self.provider_name,
-                        "model": actual_model,
-                        **usage_fields,
-                    },
-                )
-                return response_text, token_usage
+    def _accepts_images(self, models: list[str]) -> bool:
+        return (
+            "image" in self.multimodal_inputs
+            and bool(models)
+            and set(models) <= set(self.multimodal_models)
+        )
 
-            logger.warning(
-                "provider_model_missing_response_text",
-                extra={
-                    "request_id": request_id,
-                    "provider": self.provider_name,
-                    "model": actual_model,
-                },
-            )
-            return None, token_usage
+    def _user_content(self, question: str, media_parts: Optional[list]) -> object:
+        return _build_user_content(question, media_parts)
 
-        except asyncio.TimeoutError:
-            logger.warning(
-                "provider_model_timeout",
-                extra={
-                    "request_id": request_id,
-                    "provider": self.provider_name,
-                    "models": models,
-                },
-            )
-            return None, TokenUsage()
-        except Exception as exc:
-            metadata = _error_metadata(exc)
-            logger.error(
-                "provider_model_failed",
-                extra={
-                    "request_id": request_id,
-                    "provider": self.provider_name,
-                    "models": models,
-                    "status_code": getattr(exc, "status_code", None),
-                    "limit_source": metadata.get("limit_source"),
-                    "error_type": type(exc).__name__,
-                    "error_message": str(exc)[:300],
-                },
-            )
-            self._note_spend_limit(exc, request_id)
-            return None, TokenUsage()
+    def _image_part(self, image: Image.Image) -> dict:
+        return {"type": "image_url", "image_url": {"url": _image_to_data_url(image), "detail": "high"}}
+
+    def _note_failure(self, exc: BaseException, request_id: Optional[str]) -> bool:
+        self._note_spend_limit(exc, request_id)
+        return False
+
+    def _failure_log_fields(self, exc: BaseException) -> dict:
+        return {
+            "status_code": getattr(exc, "status_code", None),
+            "limit_source": _error_metadata(exc).get("limit_source"),
+        }
+
+    async def _send(
+        self,
+        models: list[str],
+        messages: list[dict],
+        *,
+        tools: Optional[list[dict]],
+        temperature: float,
+        max_tokens: Optional[int],
+    ) -> ModelTurn:
+        request_args: dict[str, object] = {
+            **_model_request_args(models),
+            "messages": messages,
+            "stream": False,
+            "temperature": temperature,
+            "timeout_ms": max(1, int(self.timeout_seconds * 1000)),
+        }
+        if self.provider_preferences:
+            request_args["provider"] = self.provider_preferences
+        if self.reasoning_effort:
+            request_args["reasoning"] = {"effort": self.reasoning_effort}
+        max_tokens = max_tokens or self.max_tokens
+        if max_tokens:
+            request_args["max_tokens"] = max_tokens
+        if tools:
+            request_args["tools"] = tools
+            request_args["tool_choice"] = "auto"
+
+        response = await self._get_client().chat.send_async(**request_args)
+        response_usage = _get_value(response, "usage")
+        cost = _get_value(response_usage, "cost") if response_usage is not None else None
+        choices = _get_value(response, "choices") or []
+        message = _get_value(choices[0], "message") if choices else None
+        # The SDK drops the response's "provider" field; generation ids can be
+        # looked up at /api/v1/generation to see which endpoint served a call.
+        generation_id = _get_value(response, "id")
+        return ModelTurn(
+            text=_extract_response_text(response),
+            tool_calls=normalize_tool_calls(_get_value(message, "tool_calls")) if message else [],
+            assistant_content=(_content_to_text(_get_value(message, "content")) or "") if message else "",
+            usage=_extract_token_usage(response),
+            model=_get_value(response, "model"),
+            cost_usd=cost if isinstance(cost, (int, float)) else None,
+            generation_id=str(generation_id) if generation_id else None,
+        )
 
     async def summarize_messages(
         self, serialized_messages: str, request_id: Optional[str] = None

@@ -107,7 +107,27 @@ def _question_embed_note(message: discord.Message) -> Optional[str]:
     return f"Link previews in the question: {text}" if text else None
 
 
-async def _add_referenced_media(message: discord.Message, media_parts: list) -> Optional[str]:
+def _retry_toolbox(interaction: discord.Interaction, refs: Optional[dict]):
+    """Rebuild the Discord tools for a retry, keeping the context's #n labels."""
+    if not refs or not config.TOOLS_DISCORD_ENABLE or interaction.channel is None:
+        return None
+    from discord_tools import DiscordToolbox
+
+    provider = get_llm_provider()
+    return DiscordToolbox(
+        interaction.channel,
+        guild=interaction.guild,
+        bot_user_id=getattr(getattr(interaction.client, "user", None), "id", None),
+        supports_media_type=provider.supports_media_type if provider else None,
+        refs=refs,
+    )
+
+
+async def _add_referenced_media(
+    message: discord.Message,
+    media_parts: list,
+    viewed: Optional[set] = None,
+) -> Optional[str]:
     """Add images the question points at: its own embeds and the replied-to message.
 
     Appends to media_parts (best effort, never rejects the request) and returns a
@@ -151,6 +171,9 @@ async def _add_referenced_media(message: discord.Message, media_parts: list) -> 
                 supports_media_type=supports,
             )
             media_parts.extend(replied_parts)
+            if replied_parts and viewed is not None:
+                # Already attached: view_media need not fetch it again.
+                viewed.add(replied_message.id)
             replied_author = getattr(replied_message.author, "display_name", None) or getattr(
                 replied_message.author, "name", "someone"
             )
@@ -318,7 +341,10 @@ def setup_handlers(client: discord.Client, tree: discord.app_commands.CommandTre
                 )
                 return
 
-            referenced_media_note = await _add_referenced_media(message, media_parts)
+            viewed_message_ids: set = set()
+            referenced_media_note = await _add_referenced_media(
+                message, media_parts, viewed_message_ids
+            )
 
             built_context = await build_ask_context(
                 client=client,
@@ -329,6 +355,10 @@ def setup_handlers(client: discord.Client, tree: discord.app_commands.CommandTre
                 source_message=message,
             )
             context_string = built_context.context_string
+            toolbox = built_context.toolbox
+            if toolbox is not None:
+                for message_id in viewed_message_ids:
+                    toolbox.mark_viewed(message_id)
             for note in (_question_embed_note(message), referenced_media_note):
                 if note:
                     context_string = f"{context_string}\n\n{note}"
@@ -342,6 +372,7 @@ def setup_handlers(client: discord.Client, tree: discord.app_commands.CommandTre
                 message.author.id,
                 priority=1 if config.is_owner(message.author.id) else 0,
                 media_parts=media_parts or None,
+                toolbox=toolbox,
             )
 
             logger.info(
@@ -460,11 +491,13 @@ async def _handle_retry_button(
             loaded_context = str(retry_record.get("context_string", ""))
             tts = bool(retry_record.get("tts", False))
             retry_media_parts = retry_record.get("media_parts")
+            retry_toolbox = _retry_toolbox(interaction, retry_record.get("tool_refs"))
         else:
             question = ""
             loaded_context = ""
             tts = False
             retry_media_parts = None
+            retry_toolbox = None
 
             # Compatibility fallback for retry buttons created before retry
             # records were introduced and still living in the current process.
@@ -506,6 +539,7 @@ async def _handle_retry_button(
             priority=2,
             media_parts=retry_media_parts,
             tts=tts,
+            toolbox=retry_toolbox,
         )
 
         logger.info(

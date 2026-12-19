@@ -30,3 +30,39 @@ class UsageHook(agents.Hook):
         callback = usage_callback.get()
         if callback is not None:
             callback(invocation)
+
+
+# Request-scoped Toolbox (discord_tools.DiscordToolbox) for the Discord tools.
+toolbox_var: ContextVar[Optional[object]] = ContextVar("mistral_toolbox", default=None)
+
+
+async def _run_toolbox(name: str, **arguments) -> str:
+    toolbox = toolbox_var.get()
+    if toolbox is None:
+        return "Discord tools are unavailable for this request."
+    result = await toolbox.run(name, arguments)  # type: ignore[attr-defined]
+    # Mistral tools return text only; images (view_media) are not offered here.
+    return result.text
+
+
+@agents.tool(model_access="direct")
+async def read_messages(before: str = "", around: str = "", count: int = 10) -> str:
+    """Read older messages in this Discord channel, or the conversation around a labelled message. before/around take a #n label from the context; leave both empty to read the messages just before the oldest one shown. Returns labelled messages, oldest first."""
+    return await _run_toolbox(
+        "read_messages", before=before or None, around=around or None, count=count
+    )
+
+
+@agents.tool(model_access="direct")
+async def search_messages(query: str = "", user: str = "", limit: int = 10) -> str:
+    """Search this Discord channel's earlier messages for all words of query, optionally only from one user (name, @username or id). Returns labelled matches, newest first."""
+    return await _run_toolbox("search_messages", query=query, user=user or None, limit=limit)
+
+
+@agents.tool(model_access="direct")
+async def user_messages(user: str, count: int = 5) -> str:
+    """Show a server member's profile and their recent messages in this channel. user is a name, @username, mention or id."""
+    return await _run_toolbox("user_messages", user=user, count=count)
+
+
+DISCORD_TEXT_TOOLS = [read_messages, search_messages, user_messages]
