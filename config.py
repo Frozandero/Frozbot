@@ -98,7 +98,7 @@ RETRY_BUTTON_EXPIRE_MINUTES: int = int(os.getenv("RETRY_BUTTON_EXPIRE_MINUTES", 
 RETRY_BUTTON_TTL_MINUTES: int = 60
 
 # Message history settings
-MESSAGE_HISTORY_LIMIT: int = int(os.getenv("MESSAGE_HISTORY_LIMIT", "10"))
+MESSAGE_HISTORY_LIMIT: int = int(os.getenv("MESSAGE_HISTORY_LIMIT", "5"))
 MESSAGE_HISTORY_SEARCH_DEPTH: int = int(
     os.getenv("MESSAGE_HISTORY_SEARCH_DEPTH", "10000")
 )
@@ -112,7 +112,12 @@ CHANNEL_SUMMARY_DEPTH: int = int(os.getenv("CHANNEL_SUMMARY_DEPTH", "50"))
 CHANNEL_SUMMARY_ENABLE: bool = (
     os.getenv("CHANNEL_SUMMARY_ENABLE", "true").lower() == "true"
 )
-CHANNEL_SUMMARY_TTL_MIN: int = int(os.getenv("CHANNEL_SUMMARY_TTL_MIN", "3"))
+CHANNEL_SUMMARY_TTL_MIN: int = int(os.getenv("CHANNEL_SUMMARY_TTL_MIN", "360"))
+# Ask-style prompts reuse a cached summary until more than this many messages
+# arrive (capped at CHANNEL_CONTEXT_LAST, which is sent raw alongside it).
+CHANNEL_SUMMARY_REFRESH_MESSAGES: int = int(
+    os.getenv("CHANNEL_SUMMARY_REFRESH_MESSAGES", "10")
+)
 
 # Queue settings
 REQUEST_DELAY_SECONDS: int = int(os.getenv("REQUEST_DELAY_SECONDS", "2"))

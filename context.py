@@ -16,6 +16,10 @@ from utils import sanitize_system_prompt
 
 logger = logging.getLogger(__name__)
 
+# Per-user histories skip messages already shown in the raw channel window.
+_RECENT_MESSAGES_SCOPE = "not already in Recent Channel Messages"
+
+
 
 @dataclass
 class BuiltAskContext:
@@ -77,6 +81,7 @@ async def get_recent_channel_messages(
                 continue
             other_messages.append(
                 {
+                    "id": getattr(message, "id", None),
                     "author_id": getattr(message.author, "id", None),
                     "author_username": getattr(message.author, "name", "Unknown"),
                     "author_display_name": getattr(
@@ -254,14 +259,39 @@ def _serialize_messages_for_summary(messages: list, depth: int) -> str:
     return "\n".join(serialized)
 
 
+async def _count_messages_since(
+    channel: Any, message_id: int, max_count: int
+) -> tuple[Optional[int], Optional[int]]:
+    """Count channel messages newer than message_id, scanning at most max_count + 1.
+
+    Returns (count, newest_message_id). count is None when message_id was not found
+    within the scanned window (too many new messages, or the message was deleted).
+    """
+    count = 0
+    newest_id: Optional[int] = None
+    async for message in channel.history(limit=max(0, max_count) + 1):  # type: ignore
+        if newest_id is None:
+            newest_id = message.id
+        if message.id == message_id:
+            return count, newest_id
+        count += 1
+    return None, newest_id
+
+
 async def get_or_refresh_channel_summary(
     channel: Any,
     depth: Optional[int] = None,
     use_cache: bool = True,
     force_refresh: bool = False,
     respect_config: bool = True,
+    max_new_messages: int = 0,
 ) -> tuple[Optional[str], Optional[int], bool]:
     """Return a cached or freshly generated summary for recent channel messages.
+
+    A cached summary is reused when no messages arrived since it was generated, or,
+    while it is younger than CHANNEL_SUMMARY_TTL_MIN, when at most max_new_messages
+    arrived. Callers that also send the newest messages raw (ask-style prompts) can
+    pass their raw window size so nothing falls between the summary and that window.
 
     Returns (summary, newest_message_id, refreshed).
     """
@@ -284,26 +314,29 @@ async def get_or_refresh_channel_summary(
             cached_at_val if isinstance(cached_at_val, datetime.datetime) else None
         )
         cache_newest: Optional[int] = cache_entry.get("newest_id")
-
-        try:
-            _, newest_id = await get_channel_messages_for_summary(channel, 1)
-        except Exception:
-            newest_id = None
-
-        if (
-            cache_newest is not None
-            and newest_id is not None
-            and newest_id == cache_newest
-        ):
-            return cache_entry.get("summary"), newest_id, False
-
-        if (
-            newest_id is None
-            and cached_at
+        within_ttl = bool(
+            cached_at
             and (datetime.datetime.now() - cached_at).total_seconds()
             < config.CHANNEL_SUMMARY_TTL_MIN * 60
-        ):
+        )
+        allowed_new = max(0, max_new_messages) if within_ttl else 0
+
+        new_count: Optional[int] = None
+        newest_id: Optional[int] = None
+        history_failed = False
+        if cache_newest is not None:
+            try:
+                new_count, newest_id = await _count_messages_since(
+                    channel, cache_newest, allowed_new
+                )
+            except Exception:
+                history_failed = True
+
+        if new_count is not None and new_count <= allowed_new:
             return cache_entry.get("summary"), newest_id, False
+
+        if history_failed and within_ttl:
+            return cache_entry.get("summary"), None, False
 
     messages_for_summary, newest_id = await get_channel_messages_for_summary(
         channel, effective_depth
@@ -336,15 +369,25 @@ async def get_or_refresh_channel_summary(
 
 
 async def get_user_recent_messages(
-    channel: Any, user_id: int, limit: Optional[int] = None
+    channel: Any,
+    user_id: int,
+    limit: Optional[int] = None,
+    exclude_message_ids: Optional[set[int]] = None,
 ) -> list:
-    """Get recent messages from a user in the given channel."""
+    """Get recent messages from a user in the given channel.
+
+    Messages whose IDs are in exclude_message_ids (for example ones already sent as
+    raw channel context) are skipped and do not count toward the limit.
+    """
     if limit is None:
         limit = config.MESSAGE_HISTORY_LIMIT
+    excluded = exclude_message_ids or set()
 
     messages = []
     try:
         async for message in channel.history(limit=config.MESSAGE_HISTORY_SEARCH_DEPTH):
+            if getattr(message, "id", None) in excluded:
+                continue
             if message.author.id == user_id and len(messages) < limit:
                 content = (
                     message.content[:200] + "..."
@@ -370,7 +413,11 @@ async def get_user_recent_messages(
 
 
 async def process_mentions_in_question(
-    question: str, guild: Optional[discord.Guild], channel: Any, client: discord.Client
+    question: str,
+    guild: Optional[discord.Guild],
+    channel: Any,
+    client: discord.Client,
+    exclude_message_ids: Optional[set[int]] = None,
 ) -> tuple[str, list]:
     """
     Process mentions in a question, extracting user context.
@@ -399,7 +446,9 @@ async def process_mentions_in_question(
                 member = guild.get_member(user_id)
                 if member:
                     # Get recent messages for this user
-                    recent_messages = await get_user_recent_messages(channel, user_id)
+                    recent_messages = await get_user_recent_messages(
+                        channel, user_id, exclude_message_ids=exclude_message_ids
+                    )
 
                     mentioned_users_context.append(
                         {
@@ -435,7 +484,7 @@ async def process_mentions_in_question(
                     try:
                         user = await client.fetch_user(user_id)
                         recent_messages = await get_user_recent_messages(
-                            channel, user_id
+                            channel, user_id, exclude_message_ids=exclude_message_ids
                         )
 
                         mentioned_users_context.append(
@@ -469,7 +518,9 @@ async def process_mentions_in_question(
                 # No guild context, try to fetch user info
                 try:
                     user = await client.fetch_user(user_id)
-                    recent_messages = await get_user_recent_messages(channel, user_id)
+                    recent_messages = await get_user_recent_messages(
+                        channel, user_id, exclude_message_ids=exclude_message_ids
+                    )
 
                     mentioned_users_context.append(
                         {
@@ -514,15 +565,46 @@ async def build_ask_context(
     source_message: Optional[discord.Message] = None,
 ) -> BuiltAskContext:
     """Build shared context for slash-command and mention-based ask requests."""
+    bot_id = client.user.id if client.user else None
+    recent_channel_messages, bot_recent_messages = await get_recent_channel_messages(
+        channel,
+        config.CHANNEL_CONTEXT_LAST,
+        self_bot_id=bot_id,
+        max_self_messages=2,
+    )
+
+    # Each message is sent to the model once: the question and replied-to message
+    # have their own sections, and per-user histories skip the raw channel window.
+    source_message_id = getattr(source_message, "id", None)
+    sent_message_ids = {
+        msg["id"] for msg in recent_channel_messages if msg.get("id") is not None
+    }
+    if source_message_id is not None:
+        sent_message_ids.add(source_message_id)
+
     replied_context = None
     replied_author_id = None
     if source_message and source_message.reference:
-        replied_context = await fetch_replied_message_context(source_message)
+        replied_context = await fetch_replied_message_context(
+            source_message, exclude_message_ids=sent_message_ids
+        )
         if replied_context:
             replied_author_id = replied_context.get("author_id")
+            if replied_context.get("message_id") is not None:
+                sent_message_ids.add(replied_context["message_id"])
+
+    own_section_ids = {
+        source_message_id,
+        (replied_context or {}).get("message_id"),
+    } - {None}
+    recent_channel_messages = [
+        msg
+        for msg in recent_channel_messages
+        if msg.get("id") not in own_section_ids
+    ]
 
     processed_question, mentioned_users_context = await process_mentions_in_question(
-        question, guild, channel, client
+        question, guild, channel, client, exclude_message_ids=sent_message_ids
     )
 
     mentioned_user_ids = set()
@@ -546,17 +628,12 @@ async def build_ask_context(
             mentioned_user_ids.add(replied_author_id)
 
     user_context = build_user_context(user)
-    user_recent_messages = await get_user_recent_messages(channel, user.id)
+    user_recent_messages = await get_user_recent_messages(
+        channel, user.id, exclude_message_ids=sent_message_ids
+    )
     user_context["recent_messages"] = user_recent_messages
 
     channel_context = getattr(channel, "name", None)
-    bot_id = client.user.id if client.user else None
-    recent_channel_messages, bot_recent_messages = await get_recent_channel_messages(
-        channel,
-        config.CHANNEL_CONTEXT_LAST,
-        self_bot_id=bot_id,
-        max_self_messages=2,
-    )
 
     user_refs = [_user_ref_from_context(user_context)]
     for user_data in mentioned_users_context:
@@ -586,8 +663,13 @@ async def build_ask_context(
     )
     bot_previous_responses_str = format_bot_previous_responses(bot_recent_messages)
 
+    # The newest CHANNEL_CONTEXT_LAST messages are sent raw, so a summary that is at
+    # most that many messages behind still leaves no gap in the conversation.
     channel_summary_str, _newest_id, _refreshed = await get_or_refresh_channel_summary(
-        channel
+        channel,
+        max_new_messages=min(
+            config.CHANNEL_SUMMARY_REFRESH_MESSAGES, config.CHANNEL_CONTEXT_LAST
+        ),
     )
 
     emoji_names: list[str] = []
@@ -720,7 +802,7 @@ def format_mentioned_users_context(
 
                 # Add recent messages if available
                 if "recent_messages" in user_data and user_data["recent_messages"]:
-                    user_info_parts.append("  Recent Messages:")
+                    user_info_parts.append(f"  Recent Messages ({_RECENT_MESSAGES_SCOPE}):")
                     for i, msg in enumerate(user_data["recent_messages"], 1):
                         msg_info = f"    {i}. [{msg['timestamp']}] {msg['content']}"
                         if msg["attachments"] > 0:
@@ -729,7 +811,9 @@ def format_mentioned_users_context(
                             msg_info += f" (+{msg['embeds']} embeds)"
                         user_info_parts.append(msg_info)
                 else:
-                    user_info_parts.append("  Recent Messages: None")
+                    user_info_parts.append(
+                        f"  Recent Messages ({_RECENT_MESSAGES_SCOPE}): None"
+                    )
 
                 # Add memories for this user if available
                 memory_key = _user_ref_from_context(user_data)["key"]
@@ -781,7 +865,7 @@ def format_user_context(user_context: dict, user_memories: dict) -> str:
 
     # Add recent messages if available
     if "recent_messages" in user_context and user_context["recent_messages"]:
-        user_info_parts.append("Recent Messages:")
+        user_info_parts.append(f"Recent Messages ({_RECENT_MESSAGES_SCOPE}):")
         for i, msg in enumerate(user_context["recent_messages"], 1):
             msg_info = f"  {i}. [{msg['timestamp']}] {msg['content']}"
             if msg["attachments"] > 0:
@@ -790,7 +874,7 @@ def format_user_context(user_context: dict, user_memories: dict) -> str:
                 msg_info += f" (+{msg['embeds']} embeds)"
             user_info_parts.append(msg_info)
     else:
-        user_info_parts.append("Recent Messages: None")
+        user_info_parts.append(f"Recent Messages ({_RECENT_MESSAGES_SCOPE}): None")
 
     # Add memories for this user if available
     memory_key = _user_ref_from_context(user_context)["key"]
@@ -868,6 +952,7 @@ def format_bot_previous_responses(bot_messages: list) -> str:
 
 async def fetch_replied_message_context(
     message: discord.Message,
+    exclude_message_ids: Optional[set[int]] = None,
 ) -> Optional[dict]:
     """
     Fetch and format context for a replied-to message.
@@ -926,12 +1011,18 @@ async def fetch_replied_message_context(
         author_context = build_user_context(replied_message.author)
         if isinstance(replied_message.author, discord.Member):
             author_recent_messages = await get_user_recent_messages(
-                message.channel, replied_message.author.id
+                message.channel,
+                replied_message.author.id,
+                exclude_message_ids={
+                    *(exclude_message_ids or set()),
+                    replied_message.id,
+                },
             )
             author_context["recent_messages"] = author_recent_messages
 
         return {
             "message": message_info,
+            "message_id": replied_message.id,
             "author_context": author_context,
             "author_id": replied_message.author.id,
         }
@@ -978,7 +1069,7 @@ def format_replied_message_context(
 
         # Add recent messages if available
         if "recent_messages" in author_context and author_context["recent_messages"]:
-            parts.append("  Recent Messages:")
+            parts.append(f"  Recent Messages ({_RECENT_MESSAGES_SCOPE}):")
             for i, msg in enumerate(
                 author_context["recent_messages"][:3], 1
             ):  # Limit to 3 most recent

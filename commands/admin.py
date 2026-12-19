@@ -251,7 +251,8 @@ def setup_admin_commands(tree: app_commands.CommandTree, client: discord.Client)
             config_info += f"• Include bot messages (raw context): {config.CHANNEL_CONTEXT_INCLUDE_BOT_MESSAGES}\n"
             config_info += f"• Summary enabled: {config.CHANNEL_SUMMARY_ENABLE}\n"
             config_info += f"• Summary depth: {config.CHANNEL_SUMMARY_DEPTH}\n"
-            config_info += f"• Summary TTL: {config.CHANNEL_SUMMARY_TTL_MIN} min\n\n"
+            config_info += f"• Summary TTL: {config.CHANNEL_SUMMARY_TTL_MIN} min\n"
+            config_info += f"• Summary refresh after: {config.CHANNEL_SUMMARY_REFRESH_MESSAGES} new messages\n\n"
             config_info += "**Commands to modify:**\n"
             config_info += (
                 "• `/sethistorylimit <number>` - Set message history limit (1-50)\n"

@@ -102,7 +102,8 @@ See `DEPLOYMENT.md` for service management and override options.
 ### Configuration
 The bot supports several configurable parameters that can be set via environment variables or owner commands:
 
-- **Message History Limit**: Number of recent messages to fetch per user (default: 5)
+- **Message History Limit**: Number of recent messages to fetch per user, skipping ones already in the raw channel context (default: 5)
+- **Channel Summary Cache**: `/ask` and mention chat reuse a cached channel summary until more than `CHANNEL_SUMMARY_REFRESH_MESSAGES` new messages arrive (default: 10, capped at `CHANNEL_CONTEXT_LAST`) or it is older than `CHANNEL_SUMMARY_TTL_MIN` (default: 360). The newest messages are always sent raw, so the summary never leaves a gap.
 - **Message History Search Depth**: How far back to search in channel history (default: 1000)
 - **Ask Command Cooldown**: Rate limiting for non-owner users via `ASK_COMMAND_COOLDOWN_SECONDS` (default: 1800 seconds)
 - **Imagine Command Cooldown**: Rate limiting for non-owner users via `IMAGINE_COMMAND_COOLDOWN_SECONDS` (default: 900 seconds)
@@ -121,7 +122,7 @@ The bot supports several configurable parameters that can be set via environment
 - This bot requires the Message Content intent for AI chat functionality.
 - The IQ is not meant to be real or serious; it is purely for entertainment.
 - AI responses are context-aware and include server, user, and message history information. The shared ask persona defaults to 1–3 direct sentences and favors irreverent humor, sarcasm, and playful roasting while prohibiting slurs and attacks on protected groups.
-- `/ask`, mention chat, and `/summarize` share the channel summary helpers. Ask-style prompts separate stable bot policy from untrusted Discord context.
+- `/ask`, mention chat, and `/summarize` share the channel summary helpers. Ask-style prompts separate stable bot policy from untrusted Discord context. Each Discord message appears once in a prompt: the question and replied-to message have their own sections, and per-user recent messages skip the raw channel window.
 - Rate limiting applies to non-owner users to prevent spam.
 - Deprecated `ASK_COMMAND_COOLDOWN_MINUTES` and `IMAGINE_COMMAND_COOLDOWN_MINUTES` values are converted to seconds at startup with a warning. Use the `*_SECONDS` names going forward.
 - The bot uses a backend-only UUID-based queue with configurable worker concurrency. Users see Discord's normal thinking state and then the final response; queue details are exposed only through owner-only admin commands.
