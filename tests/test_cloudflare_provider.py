@@ -150,8 +150,8 @@ class CloudflareProviderTests(unittest.TestCase):
         text2, _usage = asyncio.run(provider.generate_response("again", "ctx", allow_search=False))
         self.assertEqual((summary, text2), (None, None))
         self.assertEqual(len(calls), 1)  # Cloudflare stays paused until the reset.
-        self.assertEqual(provider._unavailable_until.hour, 0)
-        self.assertGreater(provider._unavailable_until, datetime.now(timezone.utc))
+        self.assertEqual(provider.pause.until.hour, 0)
+        self.assertGreater(provider.pause.until, datetime.now(timezone.utc))
 
     def test_summary_uses_gemma_with_thinking_disabled(self):
         from llm_providers.cloudflare import GEMMA_MODEL

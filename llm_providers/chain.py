@@ -29,10 +29,16 @@ def _media_types(media_parts: Optional[list]) -> list[str]:
 class ProviderChain(LLMProvider):
     """Try providers in order until one returns a result."""
 
-    def __init__(self, providers: list[LLMProvider]):
+    def __init__(
+        self,
+        providers: list[LLMProvider],
+        summary_providers: Optional[list[LLMProvider]] = None,
+    ):
         if not providers:
             raise ValueError("ProviderChain needs at least one provider")
         self.providers = providers
+        # Channel summaries may use their own order (LLM_SUMMARY_PROVIDERS).
+        self.summary_providers = summary_providers if summary_providers is not None else providers
         self.provider_name = "+".join(p.provider_name for p in providers)
 
     def is_available(self) -> bool:
@@ -100,7 +106,7 @@ class ProviderChain(LLMProvider):
     async def summarize_messages(
         self, serialized_messages: str, request_id: Optional[str] = None
     ) -> Tuple[Optional[str], TokenUsage]:
-        candidates = [p for p in self.providers if p.is_available()]
+        candidates = [p for p in self.summary_providers if p.is_available()]
         for index, provider in enumerate(candidates):
             try:
                 summary, usage = await provider.summarize_messages(

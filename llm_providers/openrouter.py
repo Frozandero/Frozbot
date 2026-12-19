@@ -3,8 +3,10 @@
 import asyncio
 import base64
 import io
+import json
 import logging
 import os
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional, Tuple
 
 from PIL import Image
@@ -18,6 +20,16 @@ except ImportError:
     OPENROUTER_SDK_AVAILABLE = False
 
 from .base import BinaryMediaPart, LLMProvider, TokenUsage
+from .spend_pause import SpendPause, parse_reset_time
+from .web_search import (
+    MAX_TOOL_ROUNDS,
+    WEB_SEARCH_TOOL,
+    SearchSession,
+    mistral_hosted_search,
+    normalize_tool_calls,
+    search_enabled,
+    system_instructions,
+)
 from logging_utils import context_log_fields, text_log_fields, token_usage_log_fields
 
 logger = logging.getLogger(__name__)
@@ -202,6 +214,94 @@ def _to_png_bytes(image_bytes: bytes) -> Optional[bytes]:
         return None
 
 
+# OPENROUTER_PROVIDER_<FIELD> settings mapped onto OpenRouter's provider routing
+# object. In frozbot.toml: [openrouter.provider] sort = "price", and
+# [openrouter.provider.max_price] prompt = 0.05 (USD per million tokens).
+_PROVIDER_LIST_FIELDS = ("order", "only", "ignore", "quantizations")
+_PROVIDER_BOOL_FIELDS = ("allow_fallbacks", "require_parameters", "zdr", "enforce_distillable_text")
+_PROVIDER_CHOICE_FIELDS = {
+    "sort": {"price", "throughput", "latency"},
+    "data_collection": {"allow", "deny"},
+}
+_PROVIDER_PRICE_FIELDS = ("prompt", "completion", "request", "image")
+
+# error.metadata.limit_source values that mean "spent until the window resets".
+_SPEND_LIMIT_SOURCES = {
+    "openrouter_key_limit",
+    "openrouter_guardrail_budget",
+    "openrouter_workspace_budget",
+}
+
+
+def _env_bool(name: str) -> Optional[bool]:
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return None
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def load_provider_preferences() -> Optional[dict[str, object]]:
+    """Build the OpenRouter provider routing object from OPENROUTER_PROVIDER_* settings."""
+    preferences: dict[str, object] = {}
+    for field in _PROVIDER_LIST_FIELDS:
+        raw = os.getenv(f"OPENROUTER_PROVIDER_{field.upper()}")
+        if raw is not None and raw.strip():
+            preferences[field] = [item.strip() for item in raw.split(",") if item.strip()]
+    for field in _PROVIDER_BOOL_FIELDS:
+        value = _env_bool(f"OPENROUTER_PROVIDER_{field.upper()}")
+        if value is not None:
+            preferences[field] = value
+    for field, allowed in _PROVIDER_CHOICE_FIELDS.items():
+        raw = (os.getenv(f"OPENROUTER_PROVIDER_{field.upper()}") or "").strip().lower()
+        if raw in allowed:
+            preferences[field] = raw
+        elif raw:
+            logger.warning(
+                "openrouter_provider_setting_invalid",
+                extra={"setting": f"OPENROUTER_PROVIDER_{field.upper()}", "value": raw},
+            )
+    max_price: dict[str, float] = {}
+    for field in _PROVIDER_PRICE_FIELDS:
+        raw = os.getenv(f"OPENROUTER_PROVIDER_MAX_PRICE_{field.upper()}")
+        if raw is None or not raw.strip():
+            continue
+        try:
+            max_price[field] = float(raw)
+        except ValueError:
+            logger.warning(
+                "openrouter_provider_setting_invalid",
+                extra={"setting": f"OPENROUTER_PROVIDER_MAX_PRICE_{field.upper()}", "value": raw},
+            )
+    if max_price:
+        preferences["max_price"] = max_price
+
+    # Older names, kept for existing .env files.
+    data_collection = os.getenv("OPENROUTER_DATA_COLLECTION", "").strip().lower()
+    if data_collection in {"allow", "deny"}:
+        preferences.setdefault("data_collection", data_collection)
+    elif data_collection:
+        logger.warning("openrouter_data_collection_invalid", extra={"value": data_collection})
+    zdr = _env_bool("OPENROUTER_ZDR")
+    if zdr is not None:
+        preferences.setdefault("zdr", zdr)
+
+    return preferences or None
+
+
+def _error_metadata(exc: BaseException) -> dict:
+    body = getattr(exc, "body", None)
+    if isinstance(body, (bytes, bytearray)):
+        body = body.decode("utf-8", "replace")
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except ValueError:
+            return {}
+    error = body.get("error") if isinstance(body, dict) else None
+    metadata = error.get("metadata") if isinstance(error, dict) else None
+    return metadata if isinstance(metadata, dict) else {}
+
+
 class OpenRouterProvider(LLMProvider):
     """OpenRouter provider with text, image, audio, and video input support."""
 
@@ -257,27 +357,12 @@ class OpenRouterProvider(LLMProvider):
         )
         self.http_referer = os.getenv("OPENROUTER_HTTP_REFERER") or None
         self.app_title = os.getenv("OPENROUTER_APP_TITLE", "Frozbot") or None
-        self.provider_preferences = self._load_provider_preferences()
+        self.provider_preferences = load_provider_preferences()
+        max_tokens = (os.getenv("OPENROUTER_MAX_TOKENS") or "").strip()
+        self.max_tokens: Optional[int] = int(max_tokens) if max_tokens else None
+        self.web_search_enabled = search_enabled("OPENROUTER_WEB_SEARCH_ENABLE")
+        self.pause = SpendPause(self.provider_name)
         self._client: Optional[object] = None
-
-    @staticmethod
-    def _load_provider_preferences() -> Optional[dict[str, object]]:
-        preferences: dict[str, object] = {}
-
-        data_collection = os.getenv("OPENROUTER_DATA_COLLECTION", "").strip().lower()
-        if data_collection in {"allow", "deny"}:
-            preferences["data_collection"] = data_collection
-        elif data_collection:
-            logger.warning(
-                "openrouter_data_collection_invalid",
-                extra={"value": data_collection},
-            )
-
-        zdr_value = os.getenv("OPENROUTER_ZDR")
-        if zdr_value is not None and zdr_value.strip():
-            preferences["zdr"] = zdr_value.strip().lower() == "true"
-
-        return preferences or None
 
     def _get_client(self):
         if self._client is not None:
@@ -318,14 +403,136 @@ class OpenRouterProvider(LLMProvider):
         except Exception:
             return None
 
+    def _note_spend_limit(self, exc: BaseException, request_id: Optional[str]) -> None:
+        """Pause OpenRouter when the key's limit or a budget is spent."""
+        status_code = getattr(exc, "status_code", None)
+        if status_code not in (402, 403):
+            return
+        metadata = _error_metadata(exc)
+        source = metadata.get("limit_source")
+        if source in _SPEND_LIMIT_SOURCES:
+            self.pause.pause(parse_reset_time(metadata.get("resets_at")), str(source), request_id)
+        elif source == "openrouter_credits":
+            # Account balance cannot cover the request: retry after an hour.
+            self.pause.pause(
+                datetime.now(timezone.utc) + timedelta(hours=1), str(source), request_id
+            )
+
+    async def _complete(
+        self,
+        models: list[str],
+        context_string: str,
+        user_content: object,
+        request_id: Optional[str],
+        *,
+        allow_search: bool,
+        temperature: float,
+        max_tokens: Optional[int],
+    ) -> tuple[Optional[str], TokenUsage, Optional[str], Optional[float]]:
+        """Run one chat request, with web_search tool rounds when allowed."""
+        usage = TokenUsage()
+        cost: Optional[float] = None
+        session = SearchSession(
+            lambda query, rid: mistral_hosted_search(query, self.timeout_seconds),
+            self.provider_name,
+            request_id,
+        )
+        system = (
+            system_instructions(
+                context_string, True, session.cache, datetime.now(timezone.utc).date().isoformat()
+            )
+            if allow_search
+            else context_string
+        )
+        messages: list[dict] = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user_content},
+        ]
+        actual_model: Optional[str] = None
+        endpoints: list[str] = []
+        text: Optional[str] = None
+        for round_number in range(MAX_TOOL_ROUNDS):
+            offer_tools = allow_search and round_number < MAX_TOOL_ROUNDS - 1
+            request_args: dict[str, object] = {
+                **_model_request_args(models),
+                "messages": messages,
+                "stream": False,
+                "temperature": temperature,
+                "timeout_ms": max(1, int(self.timeout_seconds * 1000)),
+            }
+            if self.provider_preferences:
+                request_args["provider"] = self.provider_preferences
+            if self.reasoning_effort:
+                request_args["reasoning"] = {"effort": self.reasoning_effort}
+            if max_tokens:
+                request_args["max_tokens"] = max_tokens
+            if offer_tools:
+                request_args["tools"] = [WEB_SEARCH_TOOL]
+                request_args["tool_choice"] = "auto"
+
+            response = await self._get_client().chat.send_async(**request_args)
+            round_usage = _extract_token_usage(response)
+            usage.input_tokens += round_usage.input_tokens
+            usage.output_tokens += round_usage.output_tokens
+            response_usage = _get_value(response, "usage")
+            round_cost = _get_value(response_usage, "cost") if response_usage is not None else None
+            if isinstance(round_cost, (int, float)):
+                cost = (cost or 0.0) + round_cost
+            actual_model = _get_value(response, "model") or actual_model
+            endpoint = _get_value(response, "provider")
+            if endpoint and str(endpoint) not in endpoints:
+                endpoints.append(str(endpoint))
+
+            choices = _get_value(response, "choices") or []
+            message = _get_value(choices[0], "message") if choices else None
+            tool_calls = normalize_tool_calls(_get_value(message, "tool_calls")) if message else []
+            if not tool_calls or not offer_tools:
+                text = _extract_response_text(response)
+                break
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": _content_to_text(_get_value(message, "content")) or "",
+                    "tool_calls": tool_calls,
+                }
+            )
+            messages.extend(await session.tool_messages(tool_calls))
+
+        logger.info(
+            "provider_agent_completed",
+            extra={
+                "request_id": request_id,
+                "provider": self.provider_name,
+                "model": actual_model,
+                "endpoint_providers": endpoints,
+                "cost_usd": cost,
+                **session.log_fields(),
+            },
+        )
+        return text, usage, actual_model, cost
+
     async def generate_response(
         self,
         question: str,
         context_string: str,
         media_parts: Optional[list] = None,
         request_id: Optional[str] = None,
+        *,
+        allow_search: Optional[bool] = None,
+        temperature: float = 0.9,
+        max_tokens: Optional[int] = None,
     ) -> Tuple[Optional[str], TokenUsage]:
         if not self.is_available():
+            return None, TokenUsage()
+        if self.pause.active():
+            logger.info(
+                "provider_skipped_spend_limit",
+                extra={
+                    "request_id": request_id,
+                    "provider": self.provider_name,
+                    "paused_until": self.pause.until.isoformat() if self.pause.until else None,
+                },
+            )
             return None, TokenUsage()
 
         has_audio = any(
@@ -351,26 +558,8 @@ class OpenRouterProvider(LLMProvider):
             )
             return None, TokenUsage()
 
+        search_allowed = self.web_search_enabled if allow_search is None else allow_search
         try:
-            messages = [
-                {"role": "system", "content": context_string},
-                {
-                    "role": "user",
-                    "content": _build_user_content(question, media_parts),
-                },
-            ]
-            request_args: dict[str, object] = {
-                **_model_request_args(models),
-                "messages": messages,
-                "stream": False,
-                "temperature": 0.9,
-                "timeout_ms": max(1, int(self.timeout_seconds * 1000)),
-            }
-            if self.provider_preferences:
-                request_args["provider"] = self.provider_preferences
-            if self.reasoning_effort:
-                request_args["reasoning"] = {"effort": self.reasoning_effort}
-
             logger.info(
                 "provider_model_attempt",
                 extra={
@@ -383,17 +572,27 @@ class OpenRouterProvider(LLMProvider):
                     **context_log_fields(context_string),
                 },
             )
-
-            response = await self._get_client().chat.send_async(**request_args)
-            token_usage = _extract_token_usage(response)
-            actual_model = _get_value(response, "model")
-            usage = _get_value(response, "usage")
-            cost = _get_value(usage, "cost") if usage is not None else None
+            response_text, token_usage, actual_model, cost = await self._complete(
+                models,
+                context_string,
+                _build_user_content(question, media_parts),
+                request_id,
+                allow_search=search_allowed,
+                temperature=temperature,
+                max_tokens=max_tokens or self.max_tokens,
+            )
             usage_fields: dict[str, object] = token_usage_log_fields(token_usage)
-            if isinstance(cost, (int, float)):
+            if cost is not None:
                 usage_fields["cost_usd"] = cost
-
-            response_text = _extract_response_text(response)
+            logger.info(
+                "provider_model_token_usage",
+                extra={
+                    "request_id": request_id,
+                    "provider": self.provider_name,
+                    "model": actual_model,
+                    **usage_fields,
+                },
+            )
             if response_text:
                 logger.info(
                     "provider_model_succeeded",
@@ -427,16 +626,20 @@ class OpenRouterProvider(LLMProvider):
             )
             return None, TokenUsage()
         except Exception as exc:
-            logger.exception(
+            metadata = _error_metadata(exc)
+            logger.error(
                 "provider_model_failed",
                 extra={
                     "request_id": request_id,
                     "provider": self.provider_name,
                     "models": models,
+                    "status_code": getattr(exc, "status_code", None),
+                    "limit_source": metadata.get("limit_source"),
                     "error_type": type(exc).__name__,
-                    "error_message": str(exc)[:200],
+                    "error_message": str(exc)[:300],
                 },
             )
+            self._note_spend_limit(exc, request_id)
             return None, TokenUsage()
 
     async def summarize_messages(
@@ -456,6 +659,9 @@ class OpenRouterProvider(LLMProvider):
             context_instruction,
             None,
             request_id=request_id,
+            allow_search=False,
+            temperature=0.2,
+            max_tokens=160,
         )
 
     async def generate_image(

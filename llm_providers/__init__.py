@@ -109,16 +109,27 @@ def _create_provider(provider_name: str) -> Optional[LLMProvider]:
     return registration.factory(api_key)
 
 
+def _parse_provider_names(*raw_values: str) -> list[str]:
+    ordered: list[str] = []
+    for raw in raw_values:
+        for name in raw.split(","):
+            name = name.strip().lower()
+            if name and name not in {"none", "off"} and name not in ordered:
+                ordered.append(name)
+    return ordered
+
+
 def configured_provider_names() -> list[str]:
     """Return LLM_PROVIDER followed by LLM_FALLBACK_PROVIDERS, without duplicates."""
-    names = [os.getenv("LLM_PROVIDER", "gemini")]
-    names += os.getenv("LLM_FALLBACK_PROVIDERS", "").split(",")
-    ordered: list[str] = []
-    for name in names:
-        name = name.strip().lower()
-        if name and name not in {"none", "off"} and name not in ordered:
-            ordered.append(name)
-    return ordered
+    return _parse_provider_names(
+        os.getenv("LLM_PROVIDER", "gemini"), os.getenv("LLM_FALLBACK_PROVIDERS", "")
+    )
+
+
+def configured_summary_provider_names() -> Optional[list[str]]:
+    """Return LLM_SUMMARY_PROVIDERS, or None to summarize with the chat order."""
+    raw = os.getenv("LLM_SUMMARY_PROVIDERS", "")
+    return _parse_provider_names(raw) if raw.strip() else None
 
 
 def get_provider() -> Optional[LLMProvider]:
@@ -127,21 +138,31 @@ def get_provider() -> Optional[LLMProvider]:
 
     LLM_PROVIDER selects the primary provider. LLM_FALLBACK_PROVIDERS optionally
     lists more providers (comma-separated) that are tried in order when the
-    previous one returns nothing. Each provider walks its own model list first.
+    previous one returns nothing. LLM_SUMMARY_PROVIDERS optionally gives channel
+    summaries their own order. Each provider walks its own model list first.
 
     Returns:
         LLMProvider instance or None if no provider is configured.
     """
-    providers = [
-        provider
-        for provider in (_create_provider(name) for name in configured_provider_names())
-        if provider is not None
-    ]
+    instances: dict[str, Optional[LLMProvider]] = {}
+
+    def resolve(names: list[str]) -> list[LLMProvider]:
+        resolved = []
+        for name in names:
+            if name not in instances:
+                instances[name] = _create_provider(name)
+            if instances[name] is not None:
+                resolved.append(instances[name])
+        return resolved
+
+    providers = resolve(configured_provider_names())
+    summary_names = configured_summary_provider_names()
+    summary_providers = resolve(summary_names) if summary_names is not None else None
     if not providers:
         return None
-    if len(providers) == 1:
+    if len(providers) == 1 and summary_providers is None:
         return providers[0]
 
     from .chain import ProviderChain
 
-    return ProviderChain(providers)
+    return ProviderChain(providers, summary_providers=summary_providers)

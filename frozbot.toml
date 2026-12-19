@@ -8,11 +8,47 @@
 
 [llm]
 # Primary provider, then fallbacks tried in order when a provider returns nothing
-# (for example Cloudflare after its free daily Neurons run out). Each provider
+# (for example when OpenRouter's daily key limit or Cloudflare's free daily
+# Neurons run out; a spent provider is skipped until its reset). Each provider
 # first walks its own model list below. Options: gemini, mistral, xai,
 # openrouter, cloudflare.
-provider = "cloudflare"
-fallback_providers = ["mistral"]
+provider = "openrouter"
+fallback_providers = ["cloudflare", "mistral"]
+# Channel summaries get their own order so they don't spend the OpenRouter key.
+summary_providers = ["cloudflare", "mistral"]
+
+[openrouter]
+# DeepSeek V4.1 Flash for text and image input. The API key has a $0.002 daily
+# limit set on OpenRouter; once it is spent, Cloudflare answers until 00:00 UTC.
+text_models = ["deepseek/deepseek-v4.1-flash-1214"]
+multimodal_models = ["deepseek/deepseek-v4.1-flash-1214"]
+audio_models = []
+image_models = []
+reasoning_effort = "none"
+max_tokens = 800
+timeout_seconds = 55
+app_title = "Frozbot"
+# Web search is a tool backed by Mistral's hosted search (needs MISTRAL_API_KEY),
+# not OpenRouter's paid web plugin.
+web_search_enable = true
+
+[openrouter.provider]
+# OpenRouter provider routing: cheapest eligible endpoint first, falling back
+# through the rest. require_parameters keeps only endpoints that support tools
+# and the reasoning setting. zdr/data_collection keep Discord messages on
+# zero-data-retention endpoints that don't train on them.
+sort = "price"
+allow_fallbacks = true
+require_parameters = true
+data_collection = "deny"
+zdr = true
+# Optional: only = ["modelrun/fp4", "dekallm"]  (endpoint tags from OpenRouter)
+
+[openrouter.provider.max_price]
+# USD per million tokens. With zdr this leaves ModelRun fp4, DekaLLM, Fireworks
+# spot/flex and Pearl Research fp4 (2026-12-19).
+prompt = 0.05
+completion = 0.30
 
 [cloudflare]
 # Chat and image-input models, in order. Owner-approved: Qwen 3.8 27B, Gemma 4 26B.
