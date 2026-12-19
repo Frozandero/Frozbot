@@ -105,10 +105,13 @@ def _clean_text(content: object) -> Optional[str]:
 def _usage_from_response(response: dict) -> tuple[TokenUsage, int]:
     usage = response.get("usage") or {}
     details = usage.get("completion_tokens_details") or {}
+    # Reported only by models/endpoints with prefix caching; 0 otherwise.
+    prompt_details = usage.get("prompt_tokens_details") or {}
     return (
         TokenUsage(
             input_tokens=int(usage.get("prompt_tokens") or 0),
             output_tokens=int(usage.get("completion_tokens") or 0),
+            cached_input_tokens=int(prompt_details.get("cached_tokens") or 0),
         ),
         int(details.get("reasoning_tokens") or 0),
     )

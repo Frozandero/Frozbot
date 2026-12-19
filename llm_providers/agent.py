@@ -20,7 +20,6 @@ import json
 import logging
 from abc import abstractmethod
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from typing import Any, Optional, Tuple
 
 from PIL import Image
@@ -91,12 +90,15 @@ class ToolRunner:
             tools.extend(self.toolbox.definitions(images=self.images))
         return tools
 
-    def system_prompt(self, context_string: str, current_date: str) -> str:
+    def system_prompt(self, context_string: str) -> str:
+        """Context with the search and toolbox instructions before its Discord data.
+
+        Built once per model attempt; every tool round re-sends it unchanged, so a
+        later round can reuse the provider's prompt cache from the first.
+        """
         cache = self.search.cache if self.search else {}
-        prompt = system_instructions(context_string, self.search is not None, cache, current_date)
-        if self.toolbox is not None:
-            prompt += self.toolbox.instructions(images=self.images)
-        return prompt
+        toolbox_text = self.toolbox.instructions(images=self.images) if self.toolbox is not None else ""
+        return system_instructions(context_string, self.search is not None, cache, toolbox_text)
 
     async def run(self, tool_calls: list[dict]) -> tuple[list[dict], list]:
         """Run the calls; return role=tool messages and any images to show the model."""
@@ -299,6 +301,7 @@ class ChatAgentProvider(LLMProvider):
                 continue
 
             usage_fields: dict[str, object] = token_usage_log_fields(result.usage)
+            usage_fields["cached_input_tokens"] = result.usage.cached_input_tokens
             if result.cost_usd is not None:
                 usage_fields["cost_usd"] = result.cost_usd
             log_extra = {
@@ -350,9 +353,7 @@ class ChatAgentProvider(LLMProvider):
         runner = ToolRunner(search_session, toolbox, images=self._accepts_images(models))
         tools = runner.definitions
         if tools:
-            system = runner.system_prompt(
-                context_string, datetime.now(timezone.utc).date().isoformat()
-            )
+            system = runner.system_prompt(context_string)
         else:
             # Plain completions (summaries) get the instruction text untouched.
             system = context_string
@@ -364,6 +365,7 @@ class ChatAgentProvider(LLMProvider):
         usage = TokenUsage()
         cost: Optional[float] = None
         reasoning_tokens = 0
+        cached_by_round: list[int] = []
         generation_ids: list[str] = []
         model: Optional[str] = None
         text: Optional[str] = None
@@ -381,6 +383,8 @@ class ChatAgentProvider(LLMProvider):
             rounds_used += 1
             usage.input_tokens += turn.usage.input_tokens
             usage.output_tokens += turn.usage.output_tokens
+            usage.cached_input_tokens += turn.usage.cached_input_tokens
+            cached_by_round.append(turn.usage.cached_input_tokens)
             reasoning_tokens += turn.reasoning_tokens
             if turn.cost_usd is not None:
                 cost = (cost or 0.0) + turn.cost_usd
@@ -423,6 +427,10 @@ class ChatAgentProvider(LLMProvider):
                 "generation_ids": generation_ids,
                 "cost_usd": cost,
                 "reasoning_tokens": reasoning_tokens,
+                # Prompt-cache hits: the total, and per round (round two onwards
+                # should reuse round one's prefix).
+                "cached_input_tokens": usage.cached_input_tokens,
+                "cached_tokens_by_round": cached_by_round,
                 **self._completion_log_fields(models),
                 **runner.log_fields(),
             },

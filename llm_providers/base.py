@@ -18,6 +18,9 @@ class TokenUsage:
 
     input_tokens: int = 0
     output_tokens: int = 0
+    # Part of input_tokens the provider served from its prompt cache, where the
+    # API reports it (OpenRouter, Cloudflare); 0 when unknown.
+    cached_input_tokens: int = 0
 
     @property
     def total_tokens(self) -> int:

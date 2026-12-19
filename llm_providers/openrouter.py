@@ -88,9 +88,14 @@ def _extract_token_usage(response: object) -> TokenUsage:
     if usage is None:
         return TokenUsage()
 
+    # prompt_tokens_details.cached_tokens: prompt tokens served from the
+    # endpoint's prefix cache (billed at its cached-input price).
+    details = _get_value(usage, "prompt_tokens_details")
+    cached = _get_value(details, "cached_tokens", 0) if details is not None else 0
     return TokenUsage(
         input_tokens=int(_get_value(usage, "prompt_tokens", 0) or 0),
         output_tokens=int(_get_value(usage, "completion_tokens", 0) or 0),
+        cached_input_tokens=int(cached or 0),
     )
 
 
