@@ -31,8 +31,8 @@ reasoning_effort = "none"
 max_tokens = 800
 timeout_seconds = 55
 app_title = "Frozbot"
-# Web search is a tool backed by Mistral's hosted search (needs MISTRAL_API_KEY),
-# not OpenRouter's paid web plugin.
+# Web search is a function tool run by the [web_search] backend below, not
+# OpenRouter's paid web plugin.
 web_search_enable = true
 
 [openrouter.provider]
@@ -65,8 +65,24 @@ reasoning_effort = "low"
 summary_model = "@cf/google/gemma-4-26b-a4b-it"
 timeout_seconds = 45
 max_completion_tokens = 2048
-# Web search is a tool backed by Mistral's hosted search (needs MISTRAL_API_KEY).
+# Web search is a function tool run by the [web_search] backend below.
 web_search_enable = true
+
+[web_search]
+# What runs the web_search tool for OpenRouter and Cloudflare models: "searxng"
+# (a self-hosted SearXNG instance, see searxng/ and the README; no API key) or
+# "mistral" (Mistral's hosted search, needs MISTRAL_API_KEY).
+backend = "searxng"
+searxng_url = "http://127.0.0.1:8888"
+# Results (title, URL, snippet) returned per search, 1-10.
+max_results = 6
+
+[web_fetch]
+# web_fetch tool: the model can read one public web page as text (a link someone
+# posted, or a search result). Only public http/https addresses are fetched.
+enable = true
+# Characters of page text returned per fetch.
+max_chars = 6000
 
 [tools]
 # Multi-turn Discord tools (discord_tools.py): context messages are labelled #n

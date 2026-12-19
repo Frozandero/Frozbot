@@ -11,3 +11,4 @@ mdit_plain>=1.0.1,<2
 ffmpeg>=1.4,<2
 xai-sdk>=1.5.0
 openrouter>=1.1.113,<2
+trafilatura>=2.0,<3

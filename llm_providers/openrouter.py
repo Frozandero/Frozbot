@@ -22,6 +22,7 @@ except ImportError:
 from .agent import ChatAgentProvider, ModelTurn
 from .base import BinaryMediaPart, TokenUsage
 from .spend_pause import SpendPause, parse_reset_time
+from .web_fetch import fetch_enabled
 from .web_search import normalize_tool_calls, search_enabled
 from logging_utils import text_log_fields
 
@@ -391,6 +392,7 @@ class OpenRouterProvider(ChatAgentProvider):
         max_tokens = (os.getenv("OPENROUTER_MAX_TOKENS") or "").strip()
         self.max_tokens: Optional[int] = int(max_tokens) if max_tokens else None
         self.web_search_enabled = search_enabled("OPENROUTER_WEB_SEARCH_ENABLE")
+        self.web_fetch_enabled = fetch_enabled()
         self.pause = SpendPause(self.provider_name)
         self._client: Optional[object] = None
 

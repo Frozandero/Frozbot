@@ -1,0 +1,39 @@
+# SearXNG settings for this server. Everything not set here comes from
+# /usr/local/searxng/searxng-src/searx/settings.yml.
+# Frozbot queries it on 127.0.0.1:8888 (format=json); nothing listens publicly.
+use_default_settings: true
+
+general:
+  debug: false
+  instance_name: "SearXNG"
+
+search:
+  safe_search: 0
+  autocomplete: "duckduckgo"
+  formats:
+    - html
+    - json
+
+server:
+  secret_key: "CHANGE_ME (openssl rand -hex 32)"
+  bind_address: "127.0.0.1"
+  port: 8888
+  # No rate limiter: only local processes can reach the port. Anything that
+  # publishes this instance must put its own access control in front.
+  limiter: false
+  public_instance: false
+  image_proxy: true
+
+# Engines, as tested from this server on 2026-12-19: Bing, Yahoo and
+# "google cse" answer with usable links. DuckDuckGo, Google, Qwant, Mojeek and
+# Startpage refuse it or fail to parse, and Brave answers with broken result
+# links, so they stay off. SearXNG suspends an engine by itself for a while when
+# it starts refusing. The Wikipedia, Wikidata and OpenStreetMap engines only
+# load when general.contact_url is set (Wikimedia's bot policy).
+engines:
+  - name: bing
+    disabled: false
+  - name: yahoo
+    disabled: false
+  - name: duckduckgo
+    disabled: true

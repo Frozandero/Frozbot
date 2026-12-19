@@ -207,7 +207,9 @@ class OpenRouterToolImagesTests(unittest.TestCase):
                 calls.append(kwargs)
                 return replies.pop(0)
 
-        with patch.dict(os.environ, {"OPENROUTER_MULTIMODAL_INPUTS": "image"}, clear=True):
+        with patch.dict(
+            os.environ, {"OPENROUTER_MULTIMODAL_INPUTS": "image", "WEB_FETCH_ENABLE": "false"}, clear=True
+        ):
             provider = OpenRouterProvider("key", text_models=["m"], multimodal_models=["m"])
         provider._client = SimpleNamespace(chat=FakeChat())
         toolbox = FakeToolbox(images=[Image.new("RGB", (2, 2), (255, 0, 0))])
@@ -219,7 +221,9 @@ class OpenRouterToolImagesTests(unittest.TestCase):
         self.assertTrue(image_part["image_url"]["url"].startswith("data:image/jpeg;base64,"))
 
         # Text-only model lists never get view_media.
-        with patch.dict(os.environ, {"OPENROUTER_MULTIMODAL_INPUTS": "image"}, clear=True):
+        with patch.dict(
+            os.environ, {"OPENROUTER_MULTIMODAL_INPUTS": "image", "WEB_FETCH_ENABLE": "false"}, clear=True
+        ):
             text_only = OpenRouterProvider("key", text_models=["t"], multimodal_models=["m"])
         self.assertFalse(text_only._accepts_images(["t"]))
 

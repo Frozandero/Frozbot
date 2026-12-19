@@ -2,7 +2,8 @@
 
 ChatAgentProvider owns everything that is the same for every OpenAI-style
 provider: the spend pause, trying model lists in order, the multi-turn tool loop
-(web search plus an optional request Toolbox such as Discord history), feeding
+(web search, web page fetching and an optional request Toolbox such as Discord
+history), feeding
 images that tools return back to the model, usage/cost totals and logging.
 
 A provider subclasses it and implements only its transport hooks:
@@ -28,11 +29,12 @@ from logging_utils import context_log_fields, text_log_fields, token_usage_log_f
 
 from .base import LLMProvider, TokenUsage, Toolbox, ToolResult
 from .spend_pause import SpendPause
+from .web_fetch import WEB_FETCH_TOOL, FetchSession
 from .web_search import (
     WEB_SEARCH_TOOL,
     SearchSession,
+    backend_search,
     max_tool_rounds,
-    mistral_hosted_search,
     system_instructions,
 )
 
@@ -70,7 +72,7 @@ class ConversationResult:
 
 
 class ToolRunner:
-    """Runs one request's tool calls: shared web search plus an optional Toolbox."""
+    """Runs one request's tool calls: web search, web fetch and an optional Toolbox."""
 
     def __init__(
         self,
@@ -78,14 +80,18 @@ class ToolRunner:
         toolbox: Optional[Toolbox],
         *,
         images: bool,
+        fetch: Optional[FetchSession] = None,
     ):
         self.search = search
+        self.fetch = fetch
         self.toolbox = toolbox
         self.images = images
 
     @property
     def definitions(self) -> list[dict]:
         tools = [WEB_SEARCH_TOOL] if self.search else []
+        if self.fetch is not None:
+            tools.append(WEB_FETCH_TOOL)
         if self.toolbox is not None:
             tools.extend(self.toolbox.definitions(images=self.images))
         return tools
@@ -98,7 +104,13 @@ class ToolRunner:
         """
         cache = self.search.cache if self.search else {}
         toolbox_text = self.toolbox.instructions(images=self.images) if self.toolbox is not None else ""
-        return system_instructions(context_string, self.search is not None, cache, toolbox_text)
+        return system_instructions(
+            context_string,
+            self.search is not None,
+            cache,
+            toolbox_text,
+            allow_fetch=self.fetch is not None,
+        )
 
     async def run(self, tool_calls: list[dict]) -> tuple[list[dict], list]:
         """Run the calls; return role=tool messages and any images to show the model."""
@@ -124,6 +136,8 @@ class ToolRunner:
         if name == "web_search" and self.search is not None:
             query = str(arguments.get("query") or "").strip()
             return ToolResult(await self.search.run_search(query))
+        if name == "web_fetch" and self.fetch is not None:
+            return ToolResult(await self.fetch.run(str(arguments.get("url") or "")))
         if self.toolbox is not None and self.toolbox.handles(name):
             if name == "view_media" and not self.images:
                 return ToolResult("This model cannot view images.")
@@ -134,6 +148,8 @@ class ToolRunner:
         fields: dict[str, Any] = {}
         if self.search is not None:
             fields.update(self.search.log_fields())
+        if self.fetch is not None:
+            fields.update(self.fetch.log_fields())
         if self.toolbox is not None:
             fields.update(self.toolbox.log_fields())
         return fields
@@ -147,6 +163,7 @@ class ChatAgentProvider(LLMProvider):
     # Set by subclasses in __init__.
     timeout_seconds: float = 55.0
     web_search_enabled: bool = False
+    web_fetch_enabled: bool = False
     default_temperature: float = 0.9
     pause: SpendPause
 
@@ -201,7 +218,7 @@ class ChatAgentProvider(LLMProvider):
         return {}
 
     async def _web_search(self, query: str, request_id: Optional[str]):
-        return await mistral_hosted_search(query, self.timeout_seconds)
+        return await backend_search(query, self.timeout_seconds)
 
     # -- shared behaviour ---------------------------------------------------
 
@@ -246,8 +263,11 @@ class ChatAgentProvider(LLMProvider):
             return None, TokenUsage()
 
         search_allowed = self.web_search_enabled if allow_search is None else allow_search
-        # Evidence found by one model attempt is reused by the next.
+        # Summaries and other plain completions (allow_search=False) get no web tools.
+        fetch_allowed = self.web_fetch_enabled and allow_search is not False
+        # Evidence found and pages read by one model attempt are reused by the next.
         search_cache: dict = {}
+        fetch_cache: dict = {}
         for attempt, models in enumerate(attempts, 1):
             logger.info(
                 "provider_model_attempt",
@@ -274,6 +294,7 @@ class ChatAgentProvider(LLMProvider):
                     request_id,
                     search=search_allowed,
                     search_cache=search_cache,
+                    fetch_cache=fetch_cache if fetch_allowed else None,
                     toolbox=toolbox,
                     temperature=self.default_temperature if temperature is None else temperature,
                     max_tokens=max_tokens,
@@ -341,6 +362,7 @@ class ChatAgentProvider(LLMProvider):
         search: bool,
         search_cache: dict,
         toolbox: Optional[Toolbox],
+        fetch_cache: Optional[dict] = None,
         temperature: float,
         max_tokens: Optional[int],
     ) -> ConversationResult:
@@ -350,7 +372,14 @@ class ChatAgentProvider(LLMProvider):
             if search
             else None
         )
-        runner = ToolRunner(search_session, toolbox, images=self._accepts_images(models))
+        fetch_session = (
+            FetchSession(self.provider_name, request_id, fetch_cache)
+            if fetch_cache is not None
+            else None
+        )
+        runner = ToolRunner(
+            search_session, toolbox, images=self._accepts_images(models), fetch=fetch_session
+        )
         tools = runner.definitions
         if tools:
             system = runner.system_prompt(context_string)

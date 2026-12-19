@@ -151,7 +151,7 @@ class OpenRouterRoutingTests(unittest.TestCase):
             searches.append(query)
             return "Evidence", ["https://python.org"], TokenUsage(5, 5)
 
-        with patch("llm_providers.agent.mistral_hosted_search", fake_search):
+        with patch("llm_providers.agent.backend_search", fake_search):
             text, usage = asyncio.run(provider.generate_response("latest python?", "ctx"))
 
         self.assertEqual(text, "Python 3.x is out")

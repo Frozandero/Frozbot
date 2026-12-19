@@ -19,6 +19,7 @@ from PIL import Image
 from .agent import ChatAgentProvider, ModelTurn
 from .base import TokenUsage
 from .spend_pause import SpendPause
+from .web_fetch import fetch_enabled
 from .web_search import normalize_tool_calls, search_enabled
 
 logger = logging.getLogger(__name__)
@@ -177,6 +178,7 @@ class CloudflareProvider(ChatAgentProvider):
         )
         self.max_completion_tokens = int(os.getenv("CLOUDFLARE_MAX_COMPLETION_TOKENS", "2048"))
         self.web_search_enabled = search_enabled("CLOUDFLARE_WEB_SEARCH_ENABLE")
+        self.web_fetch_enabled = fetch_enabled()
         self.pause = SpendPause(self.provider_name)
 
     # -- availability -----------------------------------------------------

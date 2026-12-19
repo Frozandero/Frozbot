@@ -53,6 +53,9 @@ class OpenRouterProviderTests(unittest.TestCase):
             reasoning_effort="",
         )
         provider._client = SimpleNamespace(chat=FakeChat())
+        # frozbot.toml may have switched the web tools on for this process.
+        provider.web_search_enabled = False
+        provider.web_fetch_enabled = False
 
         text, usage = asyncio.run(
             provider.generate_response("question", "system prompt", None)
