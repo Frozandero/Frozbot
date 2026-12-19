@@ -950,6 +950,34 @@ def format_bot_previous_responses(bot_messages: list) -> str:
     return "\n".join(formatted_bot)
 
 
+async def resolve_replied_message(message: discord.Message) -> Optional[discord.Message]:
+    """Return the message `message` replies to, fetching (and caching) it if needed.
+
+    Returns None when there is no reply or the replied-to message was deleted.
+    Raises discord.NotFound / discord.Forbidden when it cannot be fetched.
+    """
+    reference = message.reference
+    if not reference or not reference.message_id:
+        return None
+    resolved = reference.resolved
+    if isinstance(resolved, discord.DeletedReferencedMessage):
+        return None
+    if resolved is not None:
+        return resolved
+
+    channel = None
+    if reference.channel_id and message.guild:
+        channel = message.guild.get_channel(reference.channel_id)
+    # Fall back to the current channel for same-channel replies.
+    channel = channel or message.channel
+    if not channel:
+        return None
+    replied_message = await channel.fetch_message(reference.message_id)
+    # Cache it so later callers (context building, media collection) reuse it.
+    reference.resolved = replied_message
+    return replied_message
+
+
 async def fetch_replied_message_context(
     message: discord.Message,
     exclude_message_ids: Optional[set[int]] = None,
@@ -965,34 +993,7 @@ async def fetch_replied_message_context(
         return None
 
     try:
-        # Check if message is already resolved (cached)
-        replied_message = None
-        if message.reference.resolved:
-            # Check if it's a deleted message (DeletedReferencedMessage)
-            if isinstance(message.reference.resolved, discord.DeletedReferencedMessage):
-                return None
-            # Message is already cached
-            replied_message = message.reference.resolved
-
-        # If not cached, fetch it
-        if not replied_message:
-            # Try to get the channel (could be different channel for cross-channel replies)
-            if message.reference.channel_id:
-                if message.guild:
-                    channel = message.guild.get_channel(message.reference.channel_id)
-                else:
-                    channel = None
-                # If channel not found or different, try current channel (for same-channel replies)
-                if not channel:
-                    channel = message.channel
-            else:
-                channel = message.channel
-
-            if channel:
-                replied_message = await channel.fetch_message(
-                    message.reference.message_id
-                )
-
+        replied_message = await resolve_replied_message(message)
         if not replied_message:
             return None
 

@@ -72,11 +72,66 @@ class OpenRouterRoutingTests(unittest.TestCase):
                 "zdr": True,
                 "sort": "price",
                 "data_collection": "deny",
-                "max_price": {"prompt": 0.05, "completion": 0.3},
+                "max_price": {"prompt": "0.05", "completion": "0.3"},
             },
         )
         self.assertEqual(calls[0]["max_tokens"], 800)
         self.assertNotIn("tools", calls[0])
+
+    def test_sdk_sends_the_provider_object(self):
+        # Regression: the SDK silently sends "provider": null when the object
+        # fails its schema (e.g. max_price as floats), dropping all routing.
+        import httpx
+        from openrouter import OpenRouter
+
+        from llm_providers.openrouter import OpenRouterProvider, validate_provider_preferences
+
+        env = {
+            "OPENROUTER_PROVIDER_SORT": "price",
+            "OPENROUTER_PROVIDER_DATA_COLLECTION": "deny",
+            "OPENROUTER_PROVIDER_ZDR": "false",
+            "OPENROUTER_PROVIDER_MAX_PRICE_PROMPT": "0.05",
+            "OPENROUTER_PROVIDER_MAX_PRICE_COMPLETION": "0.30",
+        }
+        bodies = []
+
+        def handler(request):
+            bodies.append(json.loads(request.content))
+            return httpx.Response(
+                200,
+                json={
+                    "id": "gen-1",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "deepseek/deepseek-v4.1-flash-1214",
+                    "system_fingerprint": None,
+                    "choices": [
+                        {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}
+                    ],
+                },
+            )
+
+        with patch.dict(os.environ, env, clear=True):
+            provider = OpenRouterProvider("key", text_models=["deepseek/deepseek-v4.1-flash-1214"])
+        self.assertTrue(validate_provider_preferences(provider.provider_preferences))
+        self.assertFalse(validate_provider_preferences({"max_price": {"prompt": 0.05}}))
+
+        async def run():
+            provider._client = OpenRouter(
+                api_key="key", async_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+            )
+            return await provider.generate_response("q", "ctx", allow_search=False)
+
+        self.assertEqual(asyncio.run(run())[0], "hi")
+        self.assertEqual(
+            bodies[0]["provider"],
+            {
+                "sort": "price",
+                "data_collection": "deny",
+                "zdr": False,
+                "max_price": {"prompt": "0.05", "completion": "0.3"},
+            },
+        )
 
     def test_web_search_tool_round_trip(self):
         tool_call = SimpleNamespace(

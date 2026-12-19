@@ -4,8 +4,10 @@ import io
 import logging
 import mimetypes
 import os
+import re
 import warnings
-from typing import Optional
+from typing import Callable, Iterable, Optional
+from urllib.parse import urlsplit
 
 from PIL import Image
 
@@ -310,3 +312,174 @@ async def read_validated_media_attachment(
         filename=getattr(attachment, "filename", None),
         request_id=request_id,
     )
+
+
+# Images in embeds (Tenor/Giphy GIFs, pasted image links, link previews) are
+# fetched only through Discord's own CDN or media proxy, never from the original
+# third-party URL, so a message cannot make the bot request arbitrary hosts.
+_DISCORD_MEDIA_HOSTS = {"cdn.discordapp.com", "media.discordapp.net"}
+_DISCORD_PROXY_HOST = re.compile(r"^images-ext-\d+\.discordapp\.net$")
+# Embed types whose thumbnail is the content itself (image/GIF links) or a
+# meaningful preview frame (videos), rather than a small site icon.
+_THUMBNAIL_EMBED_TYPES = {"image", "gifv", "video"}
+EMBED_MEDIA_FETCH_TIMEOUT_SECONDS = 10
+
+
+def is_discord_media_url(url: Optional[str]) -> bool:
+    """Return whether a URL points at Discord's CDN or media proxy over HTTPS."""
+    if not url:
+        return False
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    return parts.scheme == "https" and (
+        host in _DISCORD_MEDIA_HOSTS or bool(_DISCORD_PROXY_HOST.match(host))
+    )
+
+
+def embed_image_urls(embed: object) -> list[str]:
+    """Return Discord-proxied still-image URLs that show an embed's content."""
+    candidates: list[Optional[str]] = []
+    image = getattr(embed, "image", None)
+    candidates.append(getattr(image, "proxy_url", None) or getattr(image, "url", None))
+    if getattr(embed, "type", None) in _THUMBNAIL_EMBED_TYPES:
+        thumbnail = getattr(embed, "thumbnail", None)
+        candidates.append(
+            getattr(thumbnail, "proxy_url", None) or getattr(thumbnail, "url", None)
+        )
+    urls: list[str] = []
+    for url in candidates:
+        if url and is_discord_media_url(url) and url not in urls:
+            urls.append(url)
+    return urls
+
+
+async def fetch_discord_media_bytes(
+    url: str,
+    *,
+    max_bytes: int,
+    timeout: float = EMBED_MEDIA_FETCH_TIMEOUT_SECONDS,
+) -> tuple[bytes, Optional[str]]:
+    """Download a Discord CDN/proxy URL with a size cap; return (bytes, content type)."""
+    if not is_discord_media_url(url):
+        raise MediaValidationError("Embed media is not hosted by Discord.")
+    import aiohttp
+
+    client_timeout = aiohttp.ClientTimeout(total=timeout)
+    async with aiohttp.ClientSession(timeout=client_timeout) as session:
+        async with session.get(url, allow_redirects=False) as response:
+            if response.status != 200:
+                raise MediaValidationError(f"Embed media request failed ({response.status}).")
+            if response.content_length and response.content_length > max_bytes:
+                raise MediaValidationError(
+                    f"Embed media is too large ({response.content_length} bytes; max {max_bytes})."
+                )
+            data = bytearray()
+            async for chunk in response.content.iter_chunked(64 * 1024):
+                data.extend(chunk)
+                if len(data) > max_bytes:
+                    raise MediaValidationError(
+                        f"Embed media is too large (over {max_bytes} bytes)."
+                    )
+            return bytes(data), _normalized_content_type(response.headers.get("Content-Type"))
+
+
+def _message_sources(message: object) -> list[object]:
+    """The message itself plus any forwarded-message snapshots it carries."""
+    return [message, *(getattr(message, "message_snapshots", None) or [])]
+
+
+async def collect_message_media(
+    message: object,
+    *,
+    source_name: str,
+    max_parts: int,
+    include_attachments: bool = True,
+    supports_media_type: Optional[Callable[[str], bool]] = None,
+    request_id: Optional[str] = None,
+    fetch: Optional[Callable] = None,
+) -> list:
+    """Best-effort media from a message's attachments, embeds and forwards.
+
+    Unlike the user's own attachments, problems here are logged and skipped
+    rather than rejecting the request.
+    """
+    fetch = fetch or fetch_discord_media_bytes
+    parts: list = []
+    seen_urls: set[str] = set()
+
+    def supported(media_type: str) -> bool:
+        return supports_media_type is None or supports_media_type(media_type)
+
+    def skip(reason: str, error: Optional[BaseException] = None) -> None:
+        logger.warning(
+            "message_media_skipped",
+            extra={
+                "request_id": request_id,
+                "source_name": source_name,
+                "reason": reason,
+                "error_type": type(error).__name__ if error else None,
+                "error_message": str(error)[:200] if error else None,
+            },
+        )
+
+    for source in _message_sources(message):
+        attachments: Iterable = getattr(source, "attachments", None) or []
+        for attachment in attachments if include_attachments else []:
+            if len(parts) >= max_parts:
+                return parts
+            if not is_supported_media_attachment(attachment):
+                continue
+            content_type = _attachment_content_type(attachment) or ""
+            media_type = "image/jpeg" if content_type.startswith("image/") else content_type
+            if not supported(media_type):
+                skip(f"unsupported_{content_type.split('/', 1)[0]}")
+                continue
+            url = getattr(attachment, "url", None)
+            if url:
+                seen_urls.add(url)
+            proxy_url = getattr(attachment, "proxy_url", None)
+            if proxy_url:
+                seen_urls.add(proxy_url)
+            try:
+                parts.append(
+                    await read_validated_media_attachment(
+                        attachment, source_name=source_name, request_id=request_id
+                    )
+                )
+            except Exception as exc:
+                skip("attachment_invalid", exc)
+
+        for embed in getattr(source, "embeds", None) or []:
+            if not supported("image/jpeg"):
+                break
+            for url in embed_image_urls(embed):
+                if len(parts) >= max_parts:
+                    return parts
+                if url in seen_urls:
+                    continue
+                seen_urls.add(url)
+                try:
+                    data, content_type = await fetch(
+                        url, max_bytes=config.MAX_IMAGE_ATTACHMENT_BYTES
+                    )
+                    parts.append(
+                        validate_image_bytes(
+                            data,
+                            source_name=source_name,
+                            # Pillow checks the real format; ignore odd proxy types.
+                            content_type=(
+                                content_type
+                                if content_type and content_type.startswith("image/")
+                                else None
+                            ),
+                            request_id=request_id,
+                        )
+                    )
+                    # One image per embed: the main image, else the thumbnail.
+                    break
+                except Exception as exc:
+                    skip("embed_image_invalid", exc)
+    return parts

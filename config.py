@@ -136,6 +136,9 @@ MAX_IMAGE_ATTACHMENT_BYTES: int = int(
     os.getenv("MAX_IMAGE_ATTACHMENT_BYTES", str(8 * 1024 * 1024))
 )
 MAX_IMAGE_PIXELS: int = int(os.getenv("MAX_IMAGE_PIXELS", "16000000"))
+# Most images taken from a replied-to message (attachments, GIF/image embeds,
+# forwards) and from the question's own embeds when the bot is mentioned.
+REPLY_MEDIA_MAX_IMAGES: int = int(os.getenv("REPLY_MEDIA_MAX_IMAGES", "4"))
 ALLOWED_IMAGE_FORMATS: str = os.getenv("ALLOWED_IMAGE_FORMATS", "JPEG,PNG,WEBP,GIF")
 MAX_AUDIO_ATTACHMENT_BYTES: int = int(
     os.getenv("MAX_AUDIO_ATTACHMENT_BYTES", str(20 * 1024 * 1024))

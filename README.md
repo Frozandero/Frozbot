@@ -121,6 +121,7 @@ The bot supports several configurable parameters that can be set via environment
 - **OpenRouter Reasoning**: Set `OPENROUTER_REASONING_EFFORT=none` to disable reasoning for models where it is optional. Other supported values are `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`; leaving it unset uses the model default.
 - **OpenRouter Image Generation**: Set `OPENROUTER_IMAGE_MODELS` to one or more image-output model slugs to enable `/imagine`; MiniMax M3 Free is text-output only.
 - **Queue Concurrency**: Set `MAX_CONCURRENT_REQUESTS` and `REQUEST_DELAY_SECONDS` to control worker count and pacing.
+- **Replied-To Media**: Mentioning the bot in a reply sends the replied-to message's images to the model: attachments, GIF-picker/Tenor/Giphy GIFs and image links (as one still frame), link-preview images and forwarded messages, plus GIF/image links in the question itself. Up to `REPLY_MEDIA_MAX_IMAGES` (default 4); media the provider cannot take or that fails validation is skipped. Embed images are downloaded only through Discord's CDN/media proxy.
 - **Media Input Limits**: Image inputs use `MAX_IMAGE_ATTACHMENT_BYTES`, `MAX_IMAGE_PIXELS`, and `ALLOWED_IMAGE_FORMATS`. Audio/video inputs use their corresponding `MAX_*_ATTACHMENT_BYTES` and `ALLOWED_*_FORMATS` settings.
 - **Logging**: Set `LOG_LEVEL` to control structured JSON logs. Context text is logged as length/hash metadata, not previews.
 

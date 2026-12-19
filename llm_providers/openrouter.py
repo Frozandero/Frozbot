@@ -260,13 +260,16 @@ def load_provider_preferences() -> Optional[dict[str, object]]:
                 "openrouter_provider_setting_invalid",
                 extra={"setting": f"OPENROUTER_PROVIDER_{field.upper()}", "value": raw},
             )
-    max_price: dict[str, float] = {}
+    # Prices go out as strings: the SDK's ProviderPreferences types them as
+    # str, and when validation fails it silently sends "provider": null,
+    # dropping every routing preference.
+    max_price: dict[str, str] = {}
     for field in _PROVIDER_PRICE_FIELDS:
         raw = os.getenv(f"OPENROUTER_PROVIDER_MAX_PRICE_{field.upper()}")
         if raw is None or not raw.strip():
             continue
         try:
-            max_price[field] = float(raw)
+            max_price[field] = format(float(raw), "g")
         except ValueError:
             logger.warning(
                 "openrouter_provider_setting_invalid",
@@ -286,6 +289,27 @@ def load_provider_preferences() -> Optional[dict[str, object]]:
         preferences.setdefault("zdr", zdr)
 
     return preferences or None
+
+
+def validate_provider_preferences(preferences: Optional[dict[str, object]]) -> bool:
+    """Check routing preferences against the SDK model, which drops invalid ones silently."""
+    if not preferences or not OPENROUTER_SDK_AVAILABLE:
+        return True
+    try:
+        from openrouter import components, utils
+
+        utils.unmarshal(preferences, components.ProviderPreferences)
+    except Exception as exc:
+        logger.error(
+            "openrouter_provider_preferences_invalid",
+            extra={
+                "preferences": preferences,
+                "error_type": type(exc).__name__,
+                "error_message": str(exc)[:500],
+            },
+        )
+        return False
+    return True
 
 
 def _error_metadata(exc: BaseException) -> dict:
@@ -358,6 +382,7 @@ class OpenRouterProvider(LLMProvider):
         self.http_referer = os.getenv("OPENROUTER_HTTP_REFERER") or None
         self.app_title = os.getenv("OPENROUTER_APP_TITLE", "Frozbot") or None
         self.provider_preferences = load_provider_preferences()
+        validate_provider_preferences(self.provider_preferences)
         max_tokens = (os.getenv("OPENROUTER_MAX_TOKENS") or "").strip()
         self.max_tokens: Optional[int] = int(max_tokens) if max_tokens else None
         self.web_search_enabled = search_enabled("OPENROUTER_WEB_SEARCH_ENABLE")

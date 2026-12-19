@@ -9,11 +9,12 @@ import discord
 
 from attachments import (
     MediaValidationError,
+    collect_message_media,
     is_supported_media_attachment,
     read_validated_media_attachment,
 )
 import config
-from context import build_ask_context
+from context import build_ask_context, resolve_replied_message
 from database import is_banned
 from llm import get_llm_client, get_llm_provider
 from llm_providers.base import BinaryMediaPart
@@ -59,6 +60,77 @@ async def _disable_retry_button_message(
         await interaction.message.edit(view=disable_view)
     except Exception:
         pass
+
+
+async def _add_referenced_media(message: discord.Message, media_parts: list) -> Optional[str]:
+    """Add images the question points at: its own embeds and the replied-to message.
+
+    Appends to media_parts (best effort, never rejects the request) and returns a
+    context note telling the model where the extra images came from, or None.
+    """
+    provider = get_llm_provider()
+    supports = provider.supports_media_type if provider else None
+
+    def remaining() -> int:
+        return max(0, config.REPLY_MEDIA_MAX_IMAGES - len(media_parts))
+
+    # A GIF or image link pasted with the question (its attachments are handled
+    # strictly by the caller).
+    own_embed_parts = []
+    if remaining() and message.embeds:
+        own_embed_parts = await collect_message_media(
+            message,
+            source_name="mention_embed",
+            max_parts=remaining(),
+            include_attachments=False,
+            supports_media_type=supports,
+        )
+        media_parts.extend(own_embed_parts)
+
+    replied_parts: list = []
+    replied_author = None
+    if remaining() and message.reference is not None:
+        try:
+            replied_message = await resolve_replied_message(message)
+        except Exception as exc:
+            logger.info(
+                "replied_message_media_unavailable",
+                extra={"error_type": type(exc).__name__},
+            )
+            replied_message = None
+        if replied_message is not None:
+            replied_parts = await collect_message_media(
+                replied_message,
+                source_name="replied_message_media",
+                max_parts=remaining(),
+                supports_media_type=supports,
+            )
+            media_parts.extend(replied_parts)
+            replied_author = getattr(replied_message.author, "display_name", None) or getattr(
+                replied_message.author, "name", "someone"
+            )
+
+    if own_embed_parts or replied_parts:
+        logger.info(
+            "referenced_media_added",
+            extra={
+                "user_id": message.author.id,
+                "own_embed_parts": len(own_embed_parts),
+                "replied_message_parts": len(replied_parts),
+            },
+        )
+    notes = []
+    if own_embed_parts:
+        notes.append(f"{len(own_embed_parts)} from the GIF/image link in the question")
+    if replied_parts:
+        notes.append(f"{len(replied_parts)} from the replied-to message by {replied_author}")
+    if not notes:
+        return None
+    return (
+        "Attached media: the images included with this request ("
+        + "; ".join(notes)
+        + ") are visible to you. Look at them directly; GIFs and video previews are a single still frame."
+    )
 
 
 def setup_handlers(client: discord.Client, tree: discord.app_commands.CommandTree):
@@ -207,6 +279,8 @@ def setup_handlers(client: discord.Client, tree: discord.app_commands.CommandTre
                 )
                 return
 
+            referenced_media_note = await _add_referenced_media(message, media_parts)
+
             built_context = await build_ask_context(
                 client=client,
                 user=message.author,
@@ -215,13 +289,16 @@ def setup_handlers(client: discord.Client, tree: discord.app_commands.CommandTre
                 question=question,
                 source_message=message,
             )
+            context_string = built_context.context_string
+            if referenced_media_note:
+                context_string = f"{context_string}\n\n{referenced_media_note}"
 
             # Add to queue
             request_id = await add_message_request_to_queue(
                 RequestType.ASK,
                 message,
                 built_context.processed_question,
-                built_context.context_string,
+                context_string,
                 message.author.id,
                 priority=1 if config.is_owner(message.author.id) else 0,
                 media_parts=media_parts or None,
