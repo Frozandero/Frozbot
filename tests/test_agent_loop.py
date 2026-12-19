@@ -258,6 +258,16 @@ class ChainToolboxTests(unittest.TestCase):
         self.assertEqual(asyncio.run(chain.generate_response("q", "c", toolbox=toolbox))[0], "answer")
         self.assertEqual(seen, [("plain", None), ("tools", toolbox)])
 
+    def test_brief_prompts_need_tools_on_every_provider(self):
+        from llm_providers.chain import ProviderChain, every_provider_supports_tools
+
+        tools = SimpleNamespace(provider_name="a", supports_tools=True)
+        plain = SimpleNamespace(provider_name="b", supports_tools=False)
+        self.assertTrue(every_provider_supports_tools(ProviderChain([tools, tools])))
+        self.assertFalse(every_provider_supports_tools(ProviderChain([tools, plain])))
+        self.assertTrue(every_provider_supports_tools(tools))
+        self.assertFalse(every_provider_supports_tools(None))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -44,12 +44,34 @@ def _line_prefix(message: dict, index: int, label: Optional[MessageLabeler]) -> 
     return ref or f"{index}."
 
 
+def _channel_message_entry(message: Any, content: str) -> dict:
+    """Context dict for one channel message (see format_channel_messages)."""
+    display_name = getattr(
+        message.author, "display_name", getattr(message.author, "name", "Unknown")
+    )
+    return {
+        "id": getattr(message, "id", None),
+        "author_id": getattr(message.author, "id", None),
+        "author_username": getattr(message.author, "name", "Unknown"),
+        "author_display_name": display_name,
+        "author": display_name,
+        "content": content,
+        "timestamp": message.created_at.strftime("%Y-%m-%d %H:%M"),
+        "attachments": len(message.attachments),
+        "embeds": len(message.embeds),
+        "embed_text": summarize_embed_text(message.embeds),
+        "media": describe_message_media(message.attachments, message.embeds),
+        "_message": message,
+    }
+
+
 async def get_recent_channel_messages(
     channel: Any,
     limit: int,
     max_chars_per_message: int = 200,
     self_bot_id: Optional[int] = None,
     max_self_messages: int = 2,
+    self_in_window: bool = False,
 ) -> tuple[list, list]:
     """Fetch recent channel messages for raw context.
 
@@ -62,6 +84,8 @@ async def get_recent_channel_messages(
     Args:
         self_bot_id: If provided, track this bot's own messages separately
         max_self_messages: Maximum number of bot's own messages to include (prevents feedback loops)
+        self_in_window: Also put those own messages, marked "self", into other_messages
+            so they show in conversation order (the short prompt used with tools)
     """
     other_messages: list = []
     self_messages: list = []
@@ -82,6 +106,10 @@ async def get_recent_channel_messages(
                                 ),
                             }
                         )
+                        if self_in_window:
+                            other_messages.append(
+                                {**_channel_message_entry(message, content), "self": True}
+                            )
                 continue
             if (
                 getattr(message.author, "bot", False)
@@ -93,30 +121,7 @@ async def get_recent_channel_messages(
                 content = content[:max_chars_per_message] + "..."
             if not content and not message.attachments and not message.embeds:
                 continue
-            other_messages.append(
-                {
-                    "id": getattr(message, "id", None),
-                    "author_id": getattr(message.author, "id", None),
-                    "author_username": getattr(message.author, "name", "Unknown"),
-                    "author_display_name": getattr(
-                        message.author,
-                        "display_name",
-                        getattr(message.author, "name", "Unknown"),
-                    ),
-                    "author": getattr(
-                        message.author,
-                        "display_name",
-                        getattr(message.author, "name", "Unknown"),
-                    ),
-                    "content": content,
-                    "timestamp": message.created_at.strftime("%Y-%m-%d %H:%M"),
-                    "attachments": len(message.attachments),
-                    "embeds": len(message.embeds),
-                    "embed_text": summarize_embed_text(message.embeds),
-                    "media": describe_message_media(message.attachments, message.embeds),
-                    "_message": message,
-                }
-            )
+            other_messages.append(_channel_message_entry(message, content))
     except Exception as e:
         logger.exception(
             "context_recent_channel_messages_failed",
@@ -250,6 +255,26 @@ def _user_ref_from_context(user_data: dict) -> dict:
         user_data.get("username"),
         user_data.get("name") or user_data.get("display_name"),
     )
+
+
+def get_user_memories(user: Any, channel_id: Optional[int], limit: int = 5) -> list[str]:
+    """This channel's memories about one Discord user (newest first), for tools."""
+    if channel_id is None:
+        return []
+    ref = _user_ref(
+        getattr(user, "id", None),
+        getattr(user, "name", None),
+        getattr(user, "display_name", None),
+    )
+    try:
+        memories = get_memories_for_user_refs([ref], channel_id, limit)
+    except Exception as e:
+        logger.exception(
+            "context_user_memories_failed",
+            extra={"channel_id": channel_id, "error_type": type(e).__name__},
+        )
+        return []
+    return [memory for _memory_id, _username, memory in memories.get(ref["key"], [])]
 
 
 def _dedupe_user_refs(user_refs: list[dict]) -> list[dict]:
@@ -437,15 +462,26 @@ async def process_mentions_in_question(
     channel: Any,
     client: discord.Client,
     exclude_message_ids: Optional[set[int]] = None,
+    with_recent_messages: bool = True,
 ) -> tuple[str, list]:
     """
     Process mentions in a question, extracting user context.
+
+    with_recent_messages=False skips the per-user history scan (the short prompt
+    used with tools leaves recent messages to user_messages).
 
     Returns:
         - processed_question: Question with mentions replaced by display names
         - mentioned_users_context: List of user context dicts
     """
     mentioned_users_context = []
+
+    async def recent_messages_for(user_id: int) -> list:
+        if not with_recent_messages:
+            return []
+        return await get_user_recent_messages(
+            channel, user_id, exclude_message_ids=exclude_message_ids
+        )
 
     # Discord mention patterns: <@1234567890> or <@!1234567890> (with ! for nicknames)
     mention_pattern = r"<@!?(\d+)>"
@@ -465,9 +501,7 @@ async def process_mentions_in_question(
                 member = guild.get_member(user_id)
                 if member:
                     # Get recent messages for this user
-                    recent_messages = await get_user_recent_messages(
-                        channel, user_id, exclude_message_ids=exclude_message_ids
-                    )
+                    recent_messages = await recent_messages_for(user_id)
 
                     mentioned_users_context.append(
                         {
@@ -502,9 +536,7 @@ async def process_mentions_in_question(
                     # User not in server, try to fetch user info
                     try:
                         user = await client.fetch_user(user_id)
-                        recent_messages = await get_user_recent_messages(
-                            channel, user_id, exclude_message_ids=exclude_message_ids
-                        )
+                        recent_messages = await recent_messages_for(user_id)
 
                         mentioned_users_context.append(
                             {
@@ -537,9 +569,7 @@ async def process_mentions_in_question(
                 # No guild context, try to fetch user info
                 try:
                     user = await client.fetch_user(user_id)
-                    recent_messages = await get_user_recent_messages(
-                        channel, user_id, exclude_message_ids=exclude_message_ids
-                    )
+                    recent_messages = await recent_messages_for(user_id)
 
                     mentioned_users_context.append(
                         {
@@ -580,25 +610,34 @@ def _new_toolbox(
     guild: Optional[discord.Guild],
     bot_id: Optional[int],
     question_message_id: Optional[int],
-) -> Optional[Any]:
-    """A DiscordToolbox for this request's channel, or None when tools are off."""
+) -> tuple[Optional[Any], bool]:
+    """(toolbox, brief) for this request's channel.
+
+    toolbox is a DiscordToolbox, or None when tools are off. brief is True when
+    every provider in the chain can use it: the prompt then leaves out what the
+    tools can fetch (profiles, per-user recent messages, older history).
+    """
     if not config.TOOLS_DISCORD_ENABLE or channel is None or not hasattr(channel, "history"):
-        return None
+        return None, False
     from discord_tools import DiscordToolbox
 
     try:
         from llm import get_llm_provider
+        from llm_providers.chain import every_provider_supports_tools
 
         provider = get_llm_provider()
+        brief = every_provider_supports_tools(provider)
     except Exception:
-        provider = None
-    return DiscordToolbox(
+        provider, brief = None, False
+    toolbox = DiscordToolbox(
         channel,
         guild=guild,
         bot_user_id=bot_id,
         question_message_id=question_message_id,
         supports_media_type=provider.supports_media_type if provider else None,
+        brief=brief,
     )
+    return toolbox, brief
 
 
 async def build_ask_context(
@@ -609,15 +648,28 @@ async def build_ask_context(
     question: str,
     source_message: Optional[discord.Message] = None,
 ) -> BuiltAskContext:
-    """Build shared context for slash-command and mention-based ask requests."""
+    """Build shared context for slash-command and mention-based ask requests.
+
+    With the Discord tools on for every provider ("brief"), the prompt keeps only
+    what the tools cannot fetch (policy, time, server/channel, memories, emojis,
+    the question, the replied-to message, the summary) plus the newest
+    TOOLS_CONTEXT_MESSAGES channel messages; users are reduced to name, id and
+    memories. Otherwise the full context is sent.
+    """
     bot_id = client.user.id if client.user else None
-    toolbox = _new_toolbox(channel, guild, bot_id, getattr(source_message, "id", None))
+    toolbox, brief = _new_toolbox(channel, guild, bot_id, getattr(source_message, "id", None))
     label = toolbox.label_for if toolbox is not None else None
+    # CHANNEL_CONTEXT_LAST messages are fetched either way: their authors decide
+    # whose memories are included, which no tool can fetch.
+    window_fetch = config.CHANNEL_CONTEXT_LAST
+    if brief:
+        window_fetch = max(window_fetch, config.TOOLS_CONTEXT_MESSAGES)
     recent_channel_messages, bot_recent_messages = await get_recent_channel_messages(
         channel,
-        config.CHANNEL_CONTEXT_LAST,
+        window_fetch,
         self_bot_id=bot_id,
         max_self_messages=2,
+        self_in_window=brief,
     )
 
     # Each message is sent to the model once: the question and replied-to message
@@ -633,7 +685,9 @@ async def build_ask_context(
     replied_author_id = None
     if source_message and source_message.reference:
         replied_context = await fetch_replied_message_context(
-            source_message, exclude_message_ids=sent_message_ids
+            source_message,
+            exclude_message_ids=sent_message_ids,
+            with_author_messages=not brief,
         )
         if replied_context:
             replied_author_id = replied_context.get("author_id")
@@ -651,7 +705,12 @@ async def build_ask_context(
     ]
 
     processed_question, mentioned_users_context = await process_mentions_in_question(
-        question, guild, channel, client, exclude_message_ids=sent_message_ids
+        question,
+        guild,
+        channel,
+        client,
+        exclude_message_ids=sent_message_ids,
+        with_recent_messages=not brief,
     )
 
     mentioned_user_ids = set()
@@ -664,21 +723,23 @@ async def build_ask_context(
     if client_user is not None:
         mentioned_user_ids.discard(getattr(client_user, "id", None))
 
+    # The brief prompt shows the replied-to author (name, id, memories) in the
+    # replied section only; the full prompt also lists them as a mentioned user.
+    replied_author = (replied_context or {}).get("author_context") or None
     if (
-        replied_context
+        not brief
+        and replied_author
         and replied_author_id
         and replied_author_id not in mentioned_user_ids
     ):
-        author_context = replied_context.get("author_context", {})
-        if author_context:
-            mentioned_users_context.append(author_context)
-            mentioned_user_ids.add(replied_author_id)
+        mentioned_users_context.append(replied_author)
+        mentioned_user_ids.add(replied_author_id)
 
     user_context = build_user_context(user)
-    user_recent_messages = await get_user_recent_messages(
-        channel, user.id, exclude_message_ids=sent_message_ids
-    )
-    user_context["recent_messages"] = user_recent_messages
+    if not brief:
+        user_context["recent_messages"] = await get_user_recent_messages(
+            channel, user.id, exclude_message_ids=sent_message_ids
+        )
 
     channel_context = getattr(channel, "name", None)
 
@@ -686,7 +747,11 @@ async def build_ask_context(
     for user_data in mentioned_users_context:
         if isinstance(user_data, dict):
             user_refs.append(_user_ref_from_context(user_data))
+    if brief and replied_author:
+        user_refs.append(_user_ref_from_context(replied_author))
     for message in recent_channel_messages:
+        if message.get("self"):
+            continue
         user_refs.append(
             _user_ref(
                 message.get("author_id"),
@@ -705,13 +770,27 @@ async def build_ask_context(
         timespec="seconds"
     )
 
-    channel_raw_context_str = format_channel_messages(
-        recent_channel_messages, config.CHANNEL_CONTEXT_LAST, label
-    )
-    bot_previous_responses_str = format_bot_previous_responses(bot_recent_messages)
+    channel_window_header = None
+    bot_previous_responses_str: Optional[str]
+    if brief:
+        # Own replies are already in the window, in conversation order.
+        window = recent_channel_messages[: max(0, config.TOOLS_CONTEXT_MESSAGES)]
+        channel_raw_context_str = format_channel_messages(window, len(window), label)
+        bot_previous_responses_str = None
+        channel_window_header = (
+            f"Recent Channel Messages (newest {config.TOOLS_CONTEXT_MESSAGES}, latest "
+            "first; (you) marks your own replies, do not repeat them; read_messages "
+            "shows older ones)"
+        )
+    else:
+        channel_raw_context_str = format_channel_messages(
+            recent_channel_messages, config.CHANNEL_CONTEXT_LAST, label
+        )
+        bot_previous_responses_str = format_bot_previous_responses(bot_recent_messages)
 
     # The newest CHANNEL_CONTEXT_LAST messages are sent raw, so a summary that is at
-    # most that many messages behind still leaves no gap in the conversation.
+    # most that many messages behind still leaves no gap in the conversation. The
+    # brief prompt shows fewer; anything in between is left to read_messages.
     channel_summary_str, _newest_id, _refreshed = await get_or_refresh_channel_summary(
         channel,
         max_new_messages=min(
@@ -724,9 +803,9 @@ async def build_ask_context(
         emoji_names = await list_guild_emoji_names(guild)
 
     mentioned_users_str = format_mentioned_users_context(
-        mentioned_users_context, user_memories, label
+        mentioned_users_context, user_memories, label, brief=brief
     )
-    user_context_str = format_user_context(user_context, user_memories, label)
+    user_context_str = format_user_context(user_context, user_memories, label, brief=brief)
     additional_user_memories_str = format_additional_user_memories(
         user_refs,
         user_memories,
@@ -737,13 +816,14 @@ async def build_ask_context(
                 for u in mentioned_users_context
                 if isinstance(u, dict)
             ],
+            *([_user_ref_from_context(replied_author)["key"]] if replied_author else []),
         },
     )
 
     replied_message_str = None
     if replied_context:
         replied_message_str = format_replied_message_context(
-            replied_context, user_memories, label
+            replied_context, user_memories, label, brief=brief
         )
 
     guild_member = getattr(guild, "me", None) if guild else None
@@ -767,6 +847,7 @@ async def build_ask_context(
         channel_summary_str=channel_summary_str,
         replied_message_str=replied_message_str,
         additional_user_memories_str=additional_user_memories_str,
+        channel_window_header=channel_window_header,
     )
 
     return BuiltAskContext(
@@ -811,19 +892,55 @@ def build_user_context(user: discord.abc.User) -> dict:
     return user_context
 
 
+def _user_identity(user_data: dict) -> str:
+    """'Name (@username) [id:1]'."""
+    identity = f"{user_data.get('name', 'Unknown')} (@{user_data.get('username', 'unknown')})"
+    if user_data.get("id") is not None:
+        identity += f" [id:{user_data['id']}]"
+    return identity
+
+
+def _memory_lines(
+    user_data: dict,
+    user_memories: dict,
+    indent: str,
+    limit: Optional[int] = None,
+    show_none: bool = True,
+) -> list[str]:
+    """'Memories:' and one numbered line per memory of this user (or 'None')."""
+    memories = list(user_memories.get(_user_ref_from_context(user_data)["key"]) or [])
+    if limit is not None:
+        memories = memories[:limit]
+    if not memories:
+        return [f"{indent}Memories: None"] if show_none else []
+    return [f"{indent}Memories:"] + [
+        f"{indent}  {i}. {memory}" for i, (_memory_id, _username, memory) in enumerate(memories, 1)
+    ]
+
+
 def format_mentioned_users_context(
     mentioned_users_context: list,
     user_memories: dict,
     label: Optional[MessageLabeler] = None,
+    brief: bool = False,
 ) -> str:
-    """Format mentioned users context into a string."""
+    """Format mentioned users context into a string.
+
+    brief: name, id, note and memories only (profiles come from user_messages).
+    """
     if not mentioned_users_context:
         return "None"
 
     if isinstance(mentioned_users_context[0], dict):
         users_info = []
         for user_data in mentioned_users_context:
-            if isinstance(user_data, dict):
+            if isinstance(user_data, dict) and brief:
+                parts = [f"- {_user_identity(user_data)}"]
+                if user_data.get("note"):
+                    parts.append(f"  Note: {user_data['note']}")
+                parts.extend(_memory_lines(user_data, user_memories, "  "))
+                users_info.append("\n".join(parts))
+            elif isinstance(user_data, dict):
                 user_info_parts = []
                 identity = f"{user_data['name']} (@{user_data['username']})"
                 if user_data.get("id") is not None:
@@ -889,10 +1006,18 @@ def format_user_context(
     user_context: dict,
     user_memories: dict,
     label: Optional[MessageLabeler] = None,
+    brief: bool = False,
 ) -> str:
-    """Format user context into a string."""
+    """Format user context into a string.
+
+    brief: name, id and memories only (profiles come from user_messages).
+    """
     if not user_context:
         return "Unknown"
+    if brief:
+        return "\n".join(
+            [_user_identity(user_context), *_memory_lines(user_context, user_memories, "")]
+        )
 
     user_info_parts = []
     user_info_parts.append(f"Name: {user_context['name']}")
@@ -976,10 +1101,13 @@ def format_channel_messages(
         author = msg.get("author_display_name") or msg.get("author") or "Unknown"
         username = msg.get("author_username")
         author_id = msg.get("author_id")
-        if username:
-            author += f" (@{username})"
-        if author_id is not None:
-            author += f" [id:{author_id}]"
+        if msg.get("self"):
+            author += " (you)"
+        else:
+            if username:
+                author += f" (@{username})"
+            if author_id is not None:
+                author += f" [id:{author_id}]"
         msg_info = f"{_line_prefix(msg, i, label)} [{msg['timestamp']}] {author}: {msg['content']}"
         msg_info += format_message_extras(msg)
         formatted.append(msg_info)
@@ -1120,6 +1248,7 @@ async def resolve_replied_message(message: discord.Message) -> Optional[discord.
 async def fetch_replied_message_context(
     message: discord.Message,
     exclude_message_ids: Optional[set[int]] = None,
+    with_author_messages: bool = True,
 ) -> Optional[dict]:
     """
     Fetch and format context for a replied-to message.
@@ -1159,7 +1288,7 @@ async def fetch_replied_message_context(
 
         # Build author context
         author_context = build_user_context(replied_message.author)
-        if isinstance(replied_message.author, discord.Member):
+        if with_author_messages and isinstance(replied_message.author, discord.Member):
             author_recent_messages = await get_user_recent_messages(
                 message.channel,
                 replied_message.author.id,
@@ -1193,8 +1322,12 @@ def format_replied_message_context(
     replied_context: Optional[dict],
     user_memories: dict,
     label: Optional[MessageLabeler] = None,
+    brief: bool = False,
 ) -> str:
-    """Format replied-to message context into a string."""
+    """Format replied-to message context into a string.
+
+    brief: the author is reduced to name, id and memories.
+    """
     if not replied_context:
         return "None"
 
@@ -1208,7 +1341,10 @@ def format_replied_message_context(
 
     # Format author context
     author_context = replied_context.get("author_context", {})
-    if author_context:
+    if author_context and brief:
+        parts.append(f"Author: {_user_identity(author_context)}")
+        parts.extend(_memory_lines(author_context, user_memories, "  ", limit=3, show_none=False))
+    elif author_context:
         parts.append(
             f"Author: {author_context.get('name', 'Unknown')} (@{author_context.get('username', 'unknown')})"
         )
@@ -1261,12 +1397,17 @@ async def build_full_context_string(
     channel_context: Optional[str],
     emoji_names: list[str],
     channel_raw_context_str: str,
-    bot_previous_responses_str: str,
+    bot_previous_responses_str: Optional[str],
     channel_summary_str: Optional[str],
     replied_message_str: Optional[str] = None,
     additional_user_memories_str: str = "None",
+    channel_window_header: Optional[str] = None,
 ) -> str:
-    """Build the full context string for the LLM."""
+    """Build the full context string for the LLM.
+
+    bot_previous_responses_str=None leaves that section out (the brief prompt
+    shows the bot's replies in the channel window instead).
+    """
     emoji_usage_instructions = "You can use custom server emojis by writing :emoji_name: in your answer; they will be converted to real emojis."
     emojis_context_line = "Guild Custom Emojis: " + (
         ", ".join(f":{n}:" for n in emoji_names) if emoji_names else "None"
@@ -1298,15 +1439,20 @@ async def build_full_context_string(
     if replied_message_str:
         untrusted_context += f"Replied To Message:\n{replied_message_str}\n"
 
+    window_header = (
+        channel_window_header
+        or f"Recent Channel Messages (latest first, up to {config.CHANNEL_CONTEXT_LAST})"
+    )
     untrusted_context += (
         f"Message: {message_context}\n"
         f"User:\n{user_context_str}\n"
         f"Channel: {channel_context}\n"
         f"{emoji_usage_instructions}\n"
         f"{emojis_context_line}\n"
-        f"Recent Channel Messages (latest first, up to {config.CHANNEL_CONTEXT_LAST}):\n{channel_raw_context_str}\n"
-        f"Your recent responses (for conversation continuity - DO NOT repeat these, give fresh responses):\n{bot_previous_responses_str}\n"
+        f"{window_header}:\n{channel_raw_context_str}\n"
     )
+    if bot_previous_responses_str is not None:
+        untrusted_context += f"Your recent responses (for conversation continuity - DO NOT repeat these, give fresh responses):\n{bot_previous_responses_str}\n"
 
     if channel_summary_str:
         untrusted_context += f"Channel Summary (last {config.CHANNEL_SUMMARY_DEPTH} messages, cached up to {config.CHANNEL_SUMMARY_TTL_MIN} min):\n{channel_summary_str}\n"

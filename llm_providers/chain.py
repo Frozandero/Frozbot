@@ -23,6 +23,18 @@ def tool_kwargs(provider: LLMProvider, toolbox: Optional[Toolbox]) -> dict:
     return {}
 
 
+def every_provider_supports_tools(provider: Optional[LLMProvider]) -> bool:
+    """True when every provider a request may fall back to accepts a toolbox.
+
+    Ask prompts leave fetchable context out only then; a provider without tools
+    would otherwise answer from the short prompt with no way to read more.
+    """
+    if provider is None:
+        return False
+    members = getattr(provider, "providers", None) or [provider]
+    return all(getattr(member, "supports_tools", False) for member in members)
+
+
 def _media_types(media_parts: Optional[list]) -> list[str]:
     types = []
     for part in media_parts or []:

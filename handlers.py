@@ -112,6 +112,7 @@ def _retry_toolbox(interaction: discord.Interaction, refs: Optional[dict]):
     if not refs or not config.TOOLS_DISCORD_ENABLE or interaction.channel is None:
         return None
     from discord_tools import DiscordToolbox
+    from llm_providers.chain import every_provider_supports_tools
 
     provider = get_llm_provider()
     return DiscordToolbox(
@@ -120,6 +121,8 @@ def _retry_toolbox(interaction: discord.Interaction, refs: Optional[dict]):
         bot_user_id=getattr(getattr(interaction.client, "user", None), "id", None),
         supports_media_type=provider.supports_media_type if provider else None,
         refs=refs,
+        # Same rule as when the saved context was built (context._new_toolbox).
+        brief=every_provider_supports_tools(provider),
     )
 
 

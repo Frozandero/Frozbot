@@ -263,6 +263,73 @@ class AskContextDedupeTests(unittest.TestCase):
         self.assertNotIn("chat line 15\n", prompt)
         self.assertIn("Recent Messages (not already in Recent Channel Messages):", prompt)
 
+    def test_brief_context_with_tools_keeps_only_unfetchable_context(self):
+        import config
+        import context
+
+        alice = _author(1, "alice")
+        bob = _author(2, "bob")
+        carol = _author(3, "carol")
+        bot_user = _author(99, "frozbot")
+        history = []
+        for message_id in range(1, 31):
+            author = alice if message_id % 2 else bob
+            history.append(_message(message_id, author, f"chat line {message_id}"))
+        history[21] = _message(22, carol, "chat line 22")  # in the fetched 10, not shown
+        history[28] = _message(29, bot_user, "my earlier answer")
+        question = _message(31, alice, "frozbot what did bob mean")
+        question.reference = SimpleNamespace(message_id=5, channel_id=None, resolved=history[4])
+        history.append(question)
+        channel = FakeChannel(503, history)
+        client = SimpleNamespace(user=bot_user)
+
+        fake_llm, _calls = _fake_llm_module(["summary text"])
+        provider = SimpleNamespace(supports_tools=True, supports_media_type=lambda mime: True)
+        fake_llm.get_llm_provider = lambda: provider
+        memories = mock.Mock(
+            return_value=(
+                [],
+                {"id:1": [(2, "alice", "likes cats")], "id:3": [(3, "carol", "plays bass")]},
+            )
+        )
+        config.CHANNEL_SUMMARY_CACHE.pop(channel.id, None)
+        self.addCleanup(config.CHANNEL_SUMMARY_CACHE.pop, channel.id, None)
+        with mock.patch.dict(sys.modules, {"llm": fake_llm}), mock.patch.object(
+            context, "fetch_channel_memories", memories
+        ), mock.patch.object(config, "CHANNEL_CONTEXT_LAST", 10), mock.patch.object(
+            config, "TOOLS_CONTEXT_MESSAGES", 4
+        ), mock.patch.object(config, "TOOLS_DISCORD_ENABLE", True):
+            built = asyncio.run(
+                context.build_ask_context(
+                    client, alice, channel, None, question.content, source_message=question
+                )
+            )
+
+        prompt = built.context_string
+        self.assertTrue(built.toolbox.brief)
+        # Only the newest 4 messages are shown, the bot's own reply among them.
+        for message_id in (30, 28, 27):
+            self.assertIn(f"chat line {message_id}\n", prompt)
+        self.assertIn("#2 [2026-12-19 12:00] Frozbot (you): my earlier answer", prompt)
+        self.assertNotIn("chat line 26\n", prompt)
+        self.assertNotIn("Your recent responses", prompt)
+        self.assertIn("newest 4", prompt)
+        # Users are name, id and memories; profiles and histories are left to tools.
+        self.assertIn("Alice (@alice) [id:1]\nMemories:\n  1. likes cats", prompt)
+        self.assertNotIn("Recent Messages (", prompt)
+        self.assertNotIn("Account Created", prompt)
+        # Memories still cover everyone in the last CHANNEL_CONTEXT_LAST messages.
+        self.assertIn("Carol (@carol) [id:3]:\n  1. plays bass", prompt)
+        refs = [ref["key"] for ref in memories.call_args.args[1]]
+        self.assertIn("id:3", refs)
+        self.assertNotIn("id:99", refs)
+        # The replied-to message stays, its author reduced to name and id.
+        self.assertIn("Message: #5 [2026-12-19 12:00] Alice: chat line 5", prompt)
+        self.assertIn("Author: Alice (@alice) [id:1]", prompt)
+        self.assertIn("Mentioned Users:\nNone", prompt)
+        # No per-user history scans: the window and the summary only.
+        self.assertEqual(channel.history_calls, 2)
+
 
 class EmbedTextSummaryTests(unittest.TestCase):
     def test_link_preview_text_is_kept_compactly(self):

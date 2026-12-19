@@ -4,6 +4,7 @@ import importlib.util
 import io
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 HAS_DEPS = all(importlib.util.find_spec(m) is not None for m in ("discord", "PIL"))
 
@@ -213,6 +214,28 @@ class DiscordToolboxTests(unittest.TestCase):
         result = self.run_tool(toolbox, "user_messages", user="<@1>")
         self.assertIn("Alice (@alice) [id:1]", result.text)
         self.assertIn("(+1 image)", result.text)
+        self.assertIn("Memories: none", result.text)
+
+    def test_user_messages_fetches_the_member_for_a_plain_author(self):
+        fetched = []
+
+        async def fetch_member(user_id):
+            fetched.append(user_id)
+            return BOB
+
+        guild = SimpleNamespace(get_member_named=lambda name: None, members=[], fetch_member=fetch_member)
+        result = self.run_tool(self._toolbox(guild=guild), "user_messages", user="bob")
+        self.assertEqual(fetched, [BOB.id])
+        self.assertIn("Bobby (@bob) [id:2]", result.text)
+
+    def test_user_messages_includes_channel_memories(self):
+        import discord_tools
+
+        self.channel.id = 77
+        with patch.object(discord_tools, "get_user_memories", return_value=["likes pineapple"]) as memories:
+            result = self.run_tool(self._toolbox(), "user_messages", user="bob")
+        self.assertIn("Memories: likes pineapple", result.text)
+        self.assertEqual(memories.call_args.args[1], 77)
 
     def test_run_guards_arguments_and_call_budget(self):
         import config
@@ -235,6 +258,8 @@ class DiscordToolboxTests(unittest.TestCase):
         self.assertNotIn("view_media", [d["function"]["name"] for d in toolbox.definitions(images=False)])
         self.assertIn("view_media(ref)", toolbox.instructions(images=True))
         self.assertIn("cannot view images", toolbox.instructions(images=False))
+        self.assertNotIn("short on purpose", toolbox.instructions(images=True))
+        self.assertIn("short on purpose", self._toolbox(brief=True).instructions(images=True))
 
 
 @unittest.skipUnless(HAS_DEPS, "discord.py and Pillow are required")

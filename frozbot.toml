@@ -83,8 +83,15 @@ web_search_enable = true
 # Multi-turn Discord tools (discord_tools.py): context messages are labelled #n
 # and the model may call view_media (a message's images/GIFs), read_messages
 # (older history), search_messages (keyword/author search) and user_messages
-# (a member's profile and recent messages). Read-only, current channel only.
+# (a member's profile, memories and recent messages). Read-only, current
+# channel only.
 discord_enable = true
+# With the tools on (and every provider in the chain able to use them), prompts
+# leave out what the tools can fetch: member profiles, per-user recent messages
+# and older history. They keep the persona, time, server/channel, memories,
+# emojis, the question, the replied-to message, the channel summary and this
+# many of the newest channel messages, the bot's own replies included.
+context_messages = 6
 # Model calls per request; the last one gets no tools. Each extra round
 # re-sends the conversation (~4k tokens).
 max_rounds = 5

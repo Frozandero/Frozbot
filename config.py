@@ -155,6 +155,10 @@ TOOLS_MAX_CALLS: int = int(os.getenv("TOOLS_MAX_CALLS", "8"))
 TOOLS_MAX_IMAGES: int = int(os.getenv("TOOLS_MAX_IMAGES", "4"))
 TOOLS_READ_MAX_MESSAGES: int = int(os.getenv("TOOLS_READ_MAX_MESSAGES", "20"))
 TOOLS_SEARCH_SCAN_MESSAGES: int = int(os.getenv("TOOLS_SEARCH_SCAN_MESSAGES", "500"))
+# With the tools on, prompts carry only what the tools cannot fetch plus this many
+# of the newest channel messages (the bot's own replies included); member profiles,
+# per-user recent messages and older history are left to the tools.
+TOOLS_CONTEXT_MESSAGES: int = int(os.getenv("TOOLS_CONTEXT_MESSAGES", "6"))
 ALLOWED_IMAGE_FORMATS: str = os.getenv("ALLOWED_IMAGE_FORMATS", "JPEG,PNG,WEBP,GIF")
 MAX_AUDIO_ATTACHMENT_BYTES: int = int(
     os.getenv("MAX_AUDIO_ATTACHMENT_BYTES", str(20 * 1024 * 1024))
