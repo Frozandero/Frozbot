@@ -233,5 +233,60 @@ class ReplyMediaHandlerTests(unittest.TestCase):
         self.assertEqual((note, media_parts), (None, []))
 
 
+@unittest.skipUnless(importlib.util.find_spec("discord") is not None, "discord.py is required")
+class LinkEmbedWaitTests(unittest.TestCase):
+    def _message(self, content, embeds=None, suppress=False):
+        return SimpleNamespace(
+            id=5, content=content, embeds=list(embeds or []), flags=SimpleNamespace(suppress_embeds=suppress)
+        )
+
+    def _client(self, result=None):
+        calls = []
+
+        class Client:
+            async def wait_for(self, event, *, check, timeout):
+                calls.append((event, timeout))
+                if result is None:
+                    raise asyncio.TimeoutError
+                before, after = result
+                assert check(before, after)
+                return result
+
+        return Client(), calls
+
+    def test_waits_for_preview_of_a_fresh_link(self):
+        import handlers
+
+        preview = SimpleNamespace(author=SimpleNamespace(name="unusual_whales"), title=None, description="JUST IN", fields=[])
+        message = self._message("<@1> what about this https://x.com/a/status/1")
+        client, calls = self._client((message, SimpleNamespace(id=5, embeds=[preview])))
+        asyncio.run(handlers._wait_for_link_embeds(client, message))
+        self.assertEqual(calls[0][0], "message_edit")
+        self.assertEqual(message.embeds, [preview])
+        self.assertEqual(handlers._question_embed_note(message), "Link previews in the question: [embed: unusual_whales | JUST IN]")
+
+    def test_no_wait_without_link_with_preview_or_suppressed(self):
+        import handlers
+
+        for message in (
+            self._message("no link here"),
+            self._message("https://x.com/a", embeds=[SimpleNamespace()]),
+            self._message("<https://x.com/a>"),
+            self._message("https://x.com/a", suppress=True),
+        ):
+            client, calls = self._client()
+            asyncio.run(handlers._wait_for_link_embeds(client, message))
+            self.assertEqual(calls, [])
+
+    def test_timeout_leaves_message_unchanged(self):
+        import handlers
+
+        message = self._message("https://example.com/no-preview")
+        client, calls = self._client()
+        asyncio.run(handlers._wait_for_link_embeds(client, message))
+        self.assertEqual((len(calls), message.embeds), (1, []))
+        self.assertIsNone(handlers._question_embed_note(message))
+
+
 if __name__ == "__main__":
     unittest.main()

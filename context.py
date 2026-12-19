@@ -98,6 +98,7 @@ async def get_recent_channel_messages(
                     "timestamp": message.created_at.strftime("%Y-%m-%d %H:%M"),
                     "attachments": len(message.attachments),
                     "embeds": len(message.embeds),
+                    "embed_text": summarize_embed_text(message.embeds),
                 }
             )
     except Exception as e:
@@ -138,6 +139,7 @@ async def get_channel_messages_for_summary(
                     "timestamp": message.created_at.strftime("%Y-%m-%d %H:%M"),
                     "attachments": len(message.attachments),
                     "embeds": len(message.embeds),
+                    "embed_text": summarize_embed_text(message.embeds),
                 }
             )
     except Exception as e:
@@ -251,10 +253,7 @@ def _serialize_messages_for_summary(messages: list, depth: int) -> str:
     serialized = []
     for message in reversed(messages[-depth:]):
         line = f"[{message['timestamp']}] {message['author']}: {message['content']}"
-        if message["attachments"] > 0:
-            line += f" (+{message['attachments']} attachments)"
-        if message["embeds"] > 0:
-            line += f" (+{message['embeds']} embeds)"
+        line += format_message_extras(message)
         serialized.append(line)
     return "\n".join(serialized)
 
@@ -400,6 +399,7 @@ async def get_user_recent_messages(
                         "timestamp": message.created_at.strftime("%Y-%m-%d %H:%M"),
                         "attachments": len(message.attachments),
                         "embeds": len(message.embeds),
+                        "embed_text": summarize_embed_text(message.embeds),
                     }
                 )
             if len(messages) >= limit:
@@ -805,10 +805,7 @@ def format_mentioned_users_context(
                     user_info_parts.append(f"  Recent Messages ({_RECENT_MESSAGES_SCOPE}):")
                     for i, msg in enumerate(user_data["recent_messages"], 1):
                         msg_info = f"    {i}. [{msg['timestamp']}] {msg['content']}"
-                        if msg["attachments"] > 0:
-                            msg_info += f" (+{msg['attachments']} attachments)"
-                        if msg["embeds"] > 0:
-                            msg_info += f" (+{msg['embeds']} embeds)"
+                        msg_info += format_message_extras(msg)
                         user_info_parts.append(msg_info)
                 else:
                     user_info_parts.append(
@@ -868,10 +865,7 @@ def format_user_context(user_context: dict, user_memories: dict) -> str:
         user_info_parts.append(f"Recent Messages ({_RECENT_MESSAGES_SCOPE}):")
         for i, msg in enumerate(user_context["recent_messages"], 1):
             msg_info = f"  {i}. [{msg['timestamp']}] {msg['content']}"
-            if msg["attachments"] > 0:
-                msg_info += f" (+{msg['attachments']} attachments)"
-            if msg["embeds"] > 0:
-                msg_info += f" (+{msg['embeds']} embeds)"
+            msg_info += format_message_extras(msg)
             user_info_parts.append(msg_info)
     else:
         user_info_parts.append(f"Recent Messages ({_RECENT_MESSAGES_SCOPE}): None")
@@ -931,10 +925,7 @@ def format_channel_messages(messages: list, limit: int) -> str:
         if author_id is not None:
             author += f" [id:{author_id}]"
         msg_info = f"{i}. [{msg['timestamp']}] {author}: {msg['content']}"
-        if msg["attachments"] > 0:
-            msg_info += f" (+{msg['attachments']} attachments)"
-        if msg["embeds"] > 0:
-            msg_info += f" (+{msg['embeds']} embeds)"
+        msg_info += format_message_extras(msg)
         formatted.append(msg_info)
     return "\n".join(formatted)
 
@@ -950,28 +941,62 @@ def format_bot_previous_responses(bot_messages: list) -> str:
     return "\n".join(formatted_bot)
 
 
+# Embed text budget per embed: messages in the channel/user history get a
+# short line; the question and the replied-to message get more, plus fields.
+HISTORY_EMBED_TEXT_CHARS = 300
+# Discord escapes markdown in unfurled text (e.g. "per NYT\\."); drop the escapes.
+_MARKDOWN_ESCAPE = re.compile(r"\\([\\`*_{}\[\]()#+\-.!|>~<])")
+FOCUS_EMBED_TEXT_CHARS = 600
+_MAX_EMBED_FIELDS = 3
+
+
 def summarize_embed_text(
-    embeds: list, max_embeds: int = 2, max_chars: int = 300
+    embeds: list,
+    max_embeds: int = 2,
+    max_chars: int = HISTORY_EMBED_TEXT_CHARS,
+    include_fields: bool = False,
 ) -> str:
-    """Compact text of link-preview/tweet embeds: author, title, description.
+    """Compact text of link-preview/tweet/bot embeds: author, title, description.
 
     Cheap to send and keeps what a preview says even when its image is skipped.
     """
     pieces = []
     for embed in list(embeds or [])[:max_embeds]:
-        author = getattr(getattr(embed, "author", None), "name", None)
-        fields = [
-            str(value).strip()
-            for value in (author, getattr(embed, "title", None), getattr(embed, "description", None))
-            if value and str(value).strip()
+        values = [
+            getattr(getattr(embed, "author", None), "name", None),
+            getattr(embed, "title", None),
+            getattr(embed, "description", None),
         ]
-        if not fields:
+        if include_fields:
+            for field in list(getattr(embed, "fields", None) or [])[:_MAX_EMBED_FIELDS]:
+                name, value = getattr(field, "name", None), getattr(field, "value", None)
+                if value:
+                    values.append(f"{name}: {value}" if name else value)
+        parts: list[str] = []
+        for value in values:
+            text = _MARKDOWN_ESCAPE.sub(r"\1", " ".join(str(value or "").split()))
+            if text and text.lower() not in (part.lower() for part in parts):
+                parts.append(text)
+        if not parts:
             continue
-        text = " | ".join(" ".join(field.split()) for field in fields)
+        text = " | ".join(parts)
         if len(text) > max_chars:
             text = text[: max_chars - 3].rstrip() + "..."
         pieces.append(f"[embed: {text}]")
     return " ".join(pieces)
+
+
+def format_message_extras(message: dict) -> str:
+    """Suffix for a context line: attachment count, then embed text (or count)."""
+    suffix = ""
+    if message.get("attachments", 0) > 0:
+        suffix += f" (+{message['attachments']} attachments)"
+    embed_text = message.get("embed_text")
+    if embed_text:
+        suffix += f" {embed_text}"
+    elif message.get("embeds", 0) > 0:
+        suffix += f" (+{message['embeds']} embeds)"
+    return suffix
 
 
 async def resolve_replied_message(message: discord.Message) -> Optional[discord.Message]:
@@ -1027,13 +1052,17 @@ async def fetch_replied_message_context(
             content = content[:500] + "..."
 
         message_info = f"[{replied_message.created_at.strftime('%Y-%m-%d %H:%M')}] {replied_message.author.display_name if hasattr(replied_message.author, 'display_name') else replied_message.author.name}: {content}"
-        if replied_message.attachments:
-            message_info += f" (+{len(replied_message.attachments)} attachments)"
-        if replied_message.embeds:
-            message_info += f" (+{len(replied_message.embeds)} embeds)"
-            embed_text = summarize_embed_text(replied_message.embeds)
-            if embed_text:
-                message_info += f" {embed_text}"
+        message_info += format_message_extras(
+            {
+                "attachments": len(replied_message.attachments),
+                "embeds": len(replied_message.embeds),
+                "embed_text": summarize_embed_text(
+                    replied_message.embeds,
+                    max_chars=FOCUS_EMBED_TEXT_CHARS,
+                    include_fields=True,
+                ),
+            }
+        )
 
         # Build author context
         author_context = build_user_context(replied_message.author)
@@ -1102,10 +1131,7 @@ def format_replied_message_context(
                 author_context["recent_messages"][:3], 1
             ):  # Limit to 3 most recent
                 msg_info = f"    {i}. [{msg['timestamp']}] {msg['content']}"
-                if msg.get("attachments", 0) > 0:
-                    msg_info += f" (+{msg['attachments']} attachments)"
-                if msg.get("embeds", 0) > 0:
-                    msg_info += f" (+{msg['embeds']} embeds)"
+                msg_info += format_message_extras(msg)
                 parts.append(msg_info)
 
         # Add memories for the author if available

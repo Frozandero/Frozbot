@@ -1,8 +1,10 @@
 """Event handlers for Frozbot."""
 
+import asyncio
 import datetime
 import hashlib
 import logging
+import re
 from typing import Optional
 
 import discord
@@ -14,7 +16,12 @@ from attachments import (
     read_validated_media_attachment,
 )
 import config
-from context import build_ask_context, resolve_replied_message
+from context import (
+    FOCUS_EMBED_TEXT_CHARS,
+    build_ask_context,
+    resolve_replied_message,
+    summarize_embed_text,
+)
 from database import is_banned
 from llm import get_llm_client, get_llm_provider
 from request_queue import (
@@ -59,6 +66,45 @@ async def _disable_retry_button_message(
         await interaction.message.edit(view=disable_view)
     except Exception:
         pass
+
+
+# A link Discord will unfurl: not wrapped in <...> (which suppresses previews).
+_EMBEDDABLE_LINK = re.compile(r"(?<!<)https?://\S+")
+
+
+async def _wait_for_link_embeds(client: discord.Client, message: discord.Message) -> None:
+    """Give Discord a moment to attach link previews to the question.
+
+    Discord adds embeds in a later MESSAGE_UPDATE, usually within a second or
+    two, so a fresh message with a link has none yet. discord.py updates the
+    cached message in place, so message.embeds is filled once this returns.
+    """
+    if config.LINK_EMBED_WAIT_SECONDS <= 0 or message.embeds:
+        return
+    flags = getattr(message, "flags", None)
+    if getattr(flags, "suppress_embeds", False):
+        return
+    if not _EMBEDDABLE_LINK.search(message.content or ""):
+        return
+    try:
+        _before, after = await client.wait_for(
+            "message_edit",
+            check=lambda _before, after: after.id == message.id and bool(after.embeds),
+            timeout=config.LINK_EMBED_WAIT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        logger.info("mention_link_embed_wait_timed_out", extra={"message_id": message.id})
+        return
+    if not message.embeds:
+        message.embeds = after.embeds
+
+
+def _question_embed_note(message: discord.Message) -> Optional[str]:
+    """Link-preview text (tweets, articles, bot embeds) from the question itself."""
+    text = summarize_embed_text(
+        message.embeds, max_chars=FOCUS_EMBED_TEXT_CHARS, include_fields=True
+    )
+    return f"Link previews in the question: {text}" if text else None
 
 
 async def _add_referenced_media(message: discord.Message, media_parts: list) -> Optional[str]:
@@ -240,6 +286,8 @@ def setup_handlers(client: discord.Client, tree: discord.app_commands.CommandTre
 
         # Show typing indicator while processing
         async with message.channel.typing():
+            await _wait_for_link_embeds(client, message)
+
             # Prepare optional multimodal media parts
             media_parts: list = []
             try:
@@ -281,8 +329,9 @@ def setup_handlers(client: discord.Client, tree: discord.app_commands.CommandTre
                 source_message=message,
             )
             context_string = built_context.context_string
-            if referenced_media_note:
-                context_string = f"{context_string}\n\n{referenced_media_note}"
+            for note in (_question_embed_note(message), referenced_media_note):
+                if note:
+                    context_string = f"{context_string}\n\n{note}"
 
             # Add to queue
             request_id = await add_message_request_to_queue(

@@ -139,6 +139,9 @@ MAX_IMAGE_PIXELS: int = int(os.getenv("MAX_IMAGE_PIXELS", "16000000"))
 # Most images taken from a replied-to message (attachments, GIF/image embeds,
 # forwards) and from the question's own embeds when the bot is mentioned.
 REPLY_MEDIA_MAX_IMAGES: int = int(os.getenv("REPLY_MEDIA_MAX_IMAGES", "4"))
+# Discord attaches link previews to a message a moment after it is sent; when a
+# mention contains a link with no preview yet, wait up to this long for one.
+LINK_EMBED_WAIT_SECONDS: float = float(os.getenv("LINK_EMBED_WAIT_SECONDS", "3"))
 # Images sent to models are downscaled to this many pixels on the longest side
 # (vision models bill by resolution; 1024 keeps screenshot text readable).
 # 0 disables downscaling.

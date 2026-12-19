@@ -286,5 +286,51 @@ class EmbedTextSummaryTests(unittest.TestCase):
         self.assertEqual(summarize_embed_text([]), "")
 
 
+class EmbedContextLineTests(unittest.TestCase):
+    def test_history_lines_carry_embed_text(self):
+        from context import format_channel_messages, format_message_extras, summarize_embed_text
+
+        tweet = SimpleNamespace(
+            type="rich",
+            author=SimpleNamespace(name="unusual_whales (@unusual_whales)"),
+            title=None,
+            description="JUST IN: US intelligence has assessed ...",
+            fields=[SimpleNamespace(name="Likes", value="1.2K")],
+        )
+        embed_text = summarize_embed_text([tweet])
+        self.assertEqual(
+            embed_text,
+            "[embed: unusual_whales (@unusual_whales) | JUST IN: US intelligence has assessed ...]",
+        )
+        self.assertIn("Likes: 1.2K", summarize_embed_text([tweet], include_fields=True))
+
+        line = format_channel_messages(
+            [
+                {
+                    "author": "Rutherford",
+                    "content": "how come not Xi https://x.com/a/status/1",
+                    "timestamp": "2026-12-19 21:11",
+                    "attachments": 0,
+                    "embeds": 1,
+                    "embed_text": embed_text,
+                }
+            ],
+            10,
+        )
+        self.assertIn("JUST IN: US intelligence", line)
+        self.assertNotIn("(+1 embeds)", line)
+        # Embeds without text (GIFs) and old-style dicts keep the count.
+        self.assertEqual(format_message_extras({"attachments": 1, "embeds": 1, "embed_text": ""}), " (+1 attachments) (+1 embeds)")
+        self.assertEqual(format_message_extras({"attachments": 0, "embeds": 0}), "")
+
+    def test_duplicate_embed_values_are_dropped(self):
+        from context import summarize_embed_text
+
+        embed = SimpleNamespace(author=SimpleNamespace(name="Same"), title="same", description="Other", fields=[])
+        self.assertEqual(summarize_embed_text([embed]), "[embed: Same | Other]")
+        escaped = SimpleNamespace(author=None, title=None, description="killed 14, per NYT\\. \\*not\\* bold", fields=[])
+        self.assertEqual(summarize_embed_text([escaped]), "[embed: killed 14, per NYT. *not* bold]")
+
+
 if __name__ == "__main__":
     unittest.main()
