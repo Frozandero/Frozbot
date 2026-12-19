@@ -37,12 +37,13 @@ Required environment:
 - `MISTRAL_API_KEY` when `LLM_PROVIDER=mistral`
 - `XAI_API_KEY` when `LLM_PROVIDER=xai`
 - `OPENROUTER_API_KEY` when `LLM_PROVIDER=openrouter`
+- `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` when `LLM_PROVIDER=cloudflare`
 
 Important optional environment:
 
 - `DISCORD_GUILD_ID` for guild-scoped command sync
 - `DEV_SERVER_ID` for dev-only admin commands
-- `LLM_PROVIDER`, currently `gemini`, `mistral`, `xai`, or `openrouter`
+- `LLM_PROVIDER`, currently `gemini`, `mistral`, `xai`, `openrouter`, or `cloudflare`
 - `ELEVENLABS_API_KEY` and `ELEVENLABS_VOICE_ID`
 - `ASK_ENABLE`, `IMAGINE_ENABLE`, `REQUIRE_EXPLICIT_MENTION`
 - seconds-based cooldown, context-depth, and channel-summary variables in `config.env.example`
@@ -52,11 +53,14 @@ Important optional environment:
 - `ASK_REQUEST_TIMEOUT_SECONDS` bounds ask/retry execution across provider fallbacks (default 180 seconds)
 - `MISTRAL_IMAGE_AGENT_ID` for Mistral `/imagine` support through a Mistral image-generation agent
 - `OPENROUTER_TEXT_MODELS`, `OPENROUTER_MULTIMODAL_MODELS`, `OPENROUTER_AUDIO_MODELS`, `OPENROUTER_IMAGE_MODELS`, `OPENROUTER_TIMEOUT_SECONDS`, `OPENROUTER_REASONING_EFFORT`
+- `LLM_FALLBACK_PROVIDERS` for the provider fallback chain
+- `CLOUDFLARE_TEXT_MODELS`, `CLOUDFLARE_SUMMARY_MODEL`, `CLOUDFLARE_REASONING_EFFORT`, `CLOUDFLARE_TIMEOUT_SECONDS`, `CLOUDFLARE_MAX_COMPLETION_TOKENS`, `CLOUDFLARE_WEB_SEARCH_ENABLE`
 - `MAX_AUDIO_ATTACHMENT_BYTES`, `MAX_VIDEO_ATTACHMENT_BYTES`, `ALLOWED_AUDIO_FORMATS`, `ALLOWED_VIDEO_FORMATS`
 
 ## Architecture Map
 
 - `bot.py`: Creates the Discord client, command tree, database tables, commands, handlers, and runs the bot.
+- `frozbot.toml` / `settings_file.py`: Committed non-secret settings file that fills unset environment variables.
 - `config.py`: Loads environment variables and owns mutable runtime state such as cooldowns, retry caches, channel-summary cache, and the request queue.
 - `commands/`: Registers slash commands by feature area.
   - `ask.py`: `/ask`, context assembly for slash commands, optional image/audio/video input and TTS.
@@ -69,7 +73,7 @@ Important optional environment:
 - `context.py`: Shared context construction for `/ask`, mention chat, and `/summarize`; recent messages with display name/username/user ID, channel summaries, user/member info, replied-message context, memories, and trusted/untrusted prompt sections.
 - `request_queue.py`: Backend-only priority-aware worker queue for ask/retry requests, UUID request IDs, worker concurrency, owner status/cleanup support, and response delivery. Long answers are split to retain source citations. Do not expose queue position/status to normal users.
 - `llm.py`: Provider-neutral facade around the provider system.
-- `llm_providers/`: Provider abstraction, provider registry, and concrete Gemini/Mistral/xAI/OpenRouter implementations.
+- `llm_providers/`: Provider abstraction, provider registry, and concrete Gemini/Mistral/xAI/OpenRouter/Cloudflare implementations.
 - `llm_providers/execution.py`: Shared executor, timeout, retry, and logging helper for blocking provider SDK calls.
 - `attachments.py`: Defensive image/audio/video validation for Discord attachments and avatar bytes.
 - `emoji.py`: Guild custom emoji discovery, replacement, and debug output.
@@ -87,6 +91,9 @@ Important optional environment:
 - The Gemini provider uses `google-genai>=2.3.0` and the Interactions API (`client.interactions.create`) with `store=False`. Do not reintroduce deprecated `google-generativeai` or `models.generate_content` paths unless intentionally adding a compatibility layer.
 - Gemini text/chat and image-generation fallback models are configurable through `GEMINI_TEXT_IMAGE_MODELS` and `GEMINI_IMAGE_MODELS`; do not hard-code assumptions about the project's billing tier.
 - The Mistral provider uses pinned `mistralai-agents==1.1.0` (Python 3.12+) for text and vision, with a request-local `web_search` tool defined in `llm_providers/mistral_tools.py`. Hosted search uses the documented `mistralai` Conversations API bridge with `store=False`; retain source URLs as internal evidence and bound tool calls. Log search rejection status and details; count successful searches separately from attempts. Do not append source lists automatically; show selective links only when the user asks. Summaries use native async chat completions directly, prefer configured Ministral 3B/8B models, and have an 8-second best-effort deadline without model fallback; they never search. Always cancel SDK sessions on success, failure and timeout. `/imagine` retains its separate legacy configured image-generation agent. Do not auto-create remote Mistral agents during normal bot requests.
+- The Cloudflare provider calls the Workers AI OpenAI-compatible `/ai/v1/chat/completions` REST endpoint with `aiohttp` (no extra SDK). Its models are restricted to the owner-approved `@cf/qwen/qwen3.8-27b` (chat/vision, `reasoning_effort` low by default; Cloudflare defaults to xhigh) and `@cf/google/gemma-4-26b-a4b-it` (chat fallback and summaries, `enable_thinking` false); do not add models without owner authorization. Web search is a `web_search` function tool executed through Mistral's hosted search model, at most three searches and four tool rounds. A daily-Neuron-limit error pauses Cloudflare until the next 00:00 UTC; it then returns no result so the provider chain moves on.
+- Provider fallback is generic: `get_provider()` builds `LLM_PROVIDER` plus `LLM_FALLBACK_PROVIDERS` into `llm_providers/chain.py`'s `ProviderChain` (a single provider is returned unwrapped). Providers signal failure by returning no text, never by delegating to another provider themselves. Model fallback stays inside each provider via its own model-list setting.
+- `settings_file.py` loads `frozbot.toml` (or `FROZBOT_CONFIG_FILE`) from `config.py` right after `load_dotenv()`. Keys map to environment variables (`[section] key` -> `SECTION_KEY`) and only fill unset variables, so `.env` always wins. Invalid TOML fails startup. Never put secrets in `frozbot.toml`; it is committed.
 - The OpenRouter provider uses the native async `openrouter` SDK. Its text and multimodal model fallbacks are configurable separately; `/imagine` is enabled only when `OPENROUTER_IMAGE_MODELS` is set. `OPENROUTER_REASONING_EFFORT` controls optional model reasoning, with `none` disabling it when the selected model permits. MiniMax M3 Free is the default and currently supports text/image/video input with text output, not audio input.
 - Slash command registration is config-sensitive at sync time. `ASK_ENABLE` and `IMAGINE_ENABLE` hide commands when false, and TTS options are omitted when ElevenLabs is not configured.
 - Keep slash-command `/ask` and mention-based chat behavior aligned through `context.build_ask_context()`.

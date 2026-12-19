@@ -9,8 +9,12 @@ from typing import Dict, Any, Optional
 from dotenv import load_dotenv
 import discord
 
-# Load environment variables
+from settings_file import apply_settings_file
+
+# Load environment variables. .env (and the process environment) win; the
+# optional frozbot.toml settings file only fills in variables that are unset.
 load_dotenv()
+SETTINGS_FILE = apply_settings_file()
 
 # ============================================================================
 # ENVIRONMENT VARIABLES
@@ -36,6 +40,7 @@ IS_DEV_SERVER_COMMAND: Optional[discord.Object] = (
 
 # LLM Provider Configuration
 LLM_PROVIDER: str = os.getenv("LLM_PROVIDER", "gemini").lower()
+LLM_FALLBACK_PROVIDERS: str = os.getenv("LLM_FALLBACK_PROVIDERS", "").lower()
 ELEVENLABS_API_KEY: Optional[str] = os.getenv("ELEVENLABS_API_KEY")
 
 # Feature toggles

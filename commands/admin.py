@@ -238,7 +238,14 @@ def setup_admin_commands(tree: app_commands.CommandTree, client: discord.Client)
                 f"**Max Stored Questions:** {config.MAX_STORED_QUESTIONS} questions\n\n"
             )
             config_info += "**LLM Provider:**\n"
-            config_info += f"• Selected: {config.LLM_PROVIDER}\n\n"
+            config_info += f"• Selected: {config.LLM_PROVIDER}\n"
+            config_info += f"• Fallbacks: {config.LLM_FALLBACK_PROVIDERS or 'None'}\n"
+            settings_path = config.SETTINGS_FILE.path.name if config.SETTINGS_FILE.path else "None"
+            config_info += (
+                f"• Settings file: {settings_path} "
+                f"({len(config.SETTINGS_FILE.applied)} applied, "
+                f"{len(config.SETTINGS_FILE.overridden)} overridden by .env)\n\n"
+            )
             config_info += "**Image Generation:**\n"
             config_info += f"• Enabled: {config.IMAGINE_ENABLE}\n\n"
             config_info += "**TTS:**\n"

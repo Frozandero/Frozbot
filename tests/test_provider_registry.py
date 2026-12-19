@@ -10,7 +10,7 @@ class ProviderRegistryTests(unittest.TestCase):
 
         self.assertEqual(
             available_provider_names(),
-            ("gemini", "mistral", "xai", "openrouter"),
+            ("gemini", "mistral", "xai", "openrouter", "cloudflare"),
         )
 
     def test_get_provider_returns_none_for_missing_key(self):

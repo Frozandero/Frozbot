@@ -1,0 +1,40 @@
+# Frozbot settings (non-secret). Every key maps to the environment variable of
+# the same name: [section] key -> SECTION_KEY, e.g. [cloudflare] reasoning_effort
+# -> CLOUDFLARE_REASONING_EFFORT. Lists become comma-separated values.
+#
+# Anything set in .env (or the process environment) overrides this file, so put
+# API keys and machine-specific overrides in .env and keep shared defaults here.
+# Any variable from config.env.example can be set here the same way.
+
+[llm]
+# Primary provider, then fallbacks tried in order when a provider returns nothing
+# (for example Cloudflare after its free daily Neurons run out). Each provider
+# first walks its own model list below. Options: gemini, mistral, xai,
+# openrouter, cloudflare.
+provider = "cloudflare"
+fallback_providers = ["mistral"]
+
+[cloudflare]
+# Chat and image-input models, in order. Owner-approved: Qwen 3.8 27B, Gemma 4 26B.
+text_models = ["@cf/qwen/qwen3.8-27b", "@cf/google/gemma-4-26b-a4b-it"]
+# Qwen reasoning effort: low, medium, or xhigh (Cloudflare's default).
+# Reasoning tokens are billed as output.
+reasoning_effort = "low"
+# Channel summaries run on Gemma with thinking disabled (about 5x cheaper).
+summary_model = "@cf/google/gemma-4-26b-a4b-it"
+timeout_seconds = 45
+max_completion_tokens = 2048
+# Web search is a tool backed by Mistral's hosted search (needs MISTRAL_API_KEY).
+web_search_enable = true
+
+[mistral]
+# Used as the fallback provider. Owner-approved models only, tried in order.
+text_models = [
+  "ministral-14b-latest",
+  "ministral-8b-latest",
+  "ministral-3b-latest",
+  "open-mistral-nemo",
+  "open-mistral-7b",
+  "codestral-latest",
+]
+web_search_enable = true
