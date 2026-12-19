@@ -83,6 +83,9 @@ max_results = 6
 enable = true
 # Characters of page text returned per fetch.
 max_chars = 6000
+# User-Agent sent to fetched sites. It names this bot and its repository because
+# some sites (Wikipedia) refuse clients whose User-Agent has no contact URL.
+user_agent = "Mozilla/5.0 (compatible; Frozbot/1.0; +https://github.com/Frozandero/Frozbot)"
 
 [tools]
 # Multi-turn Discord tools (discord_tools.py): context messages are labelled #n

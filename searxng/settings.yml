@@ -6,6 +6,9 @@ use_default_settings: true
 general:
   debug: false
   instance_name: "SearXNG"
+  # Wikimedia only answers clients that name a contact; SearXNG puts this URL
+  # in the User-Agent of its Wikipedia and OpenStreetMap requests.
+  contact_url: "https://github.com/Frozandero/Frozbot"
 
 search:
   safe_search: 0
@@ -28,12 +31,16 @@ server:
 # "google cse" answer with usable links. DuckDuckGo, Google, Qwant, Mojeek and
 # Startpage refuse it or fail to parse, and Brave answers with broken result
 # links, so they stay off. SearXNG suspends an engine by itself for a while when
-# it starts refusing. The Wikipedia, Wikidata and OpenStreetMap engines only
-# load when general.contact_url is set (Wikimedia's bot policy).
+# it starts refusing. Wikipedia answers too (it needs
+# general.contact_url above) and adds an infobox to matching searches. Wikidata
+# timed out on most queries and held every search for its full 3 seconds, so it
+# is off.
 engines:
   - name: bing
     disabled: false
   - name: yahoo
     disabled: false
   - name: duckduckgo
+    disabled: true
+  - name: wikidata
     disabled: true
