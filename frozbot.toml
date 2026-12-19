@@ -22,6 +22,8 @@ summary_providers = ["cloudflare", "mistral"]
 # limit set on OpenRouter; once it is spent, Cloudflare answers until 00:00 UTC.
 text_models = ["deepseek/deepseek-v4.1-flash-1214"]
 multimodal_models = ["deepseek/deepseek-v4.1-flash-1214"]
+# Inputs the multimodal models accept. DeepSeek V4.1 Flash: text and images.
+multimodal_inputs = ["image"]
 audio_models = []
 image_models = []
 reasoning_effort = "none"

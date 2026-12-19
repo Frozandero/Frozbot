@@ -246,16 +246,31 @@ class OpenRouterProviderTests(unittest.TestCase):
     def test_minimax_default_does_not_claim_audio_input(self):
         from llm_providers.openrouter import OpenRouterProvider
 
-        provider = OpenRouterProvider(
-            "test-key",
-            multimodal_models=["minimax/minimax-m3:free"],
-            audio_models=[],
-        )
+        with patch.dict(os.environ, {"OPENROUTER_MULTIMODAL_INPUTS": "image,video"}):
+            provider = OpenRouterProvider(
+                "test-key",
+                multimodal_models=["minimax/minimax-m3:free"],
+                audio_models=[],
+            )
         provider._client = SimpleNamespace()
 
         self.assertFalse(provider.supports_media_type("audio/mpeg"))
         self.assertTrue(provider.supports_media_type("image/png"))
         self.assertTrue(provider.supports_media_type("video/mp4"))
+
+    def test_image_only_models_do_not_claim_video(self):
+        from llm_providers.openrouter import OpenRouterProvider
+
+        with patch.dict(os.environ, {"OPENROUTER_MULTIMODAL_INPUTS": "image"}):
+            provider = OpenRouterProvider(
+                "test-key",
+                multimodal_models=["deepseek/deepseek-v4.1-flash-1214"],
+                audio_models=[],
+            )
+
+        self.assertTrue(provider.supports_media_type("image/jpeg"))
+        self.assertFalse(provider.supports_media_type("video/mp4"))
+        self.assertFalse(provider.supports_media_type("audio/mpeg"))
 
 
 if __name__ == "__main__":

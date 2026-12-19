@@ -58,15 +58,15 @@ class EmbedUrlTests(unittest.TestCase):
 
         self.assertEqual(embed_image_urls(_gifv_embed()), [TENOR_THUMB])
 
-    def test_link_preview_uses_main_image_but_not_site_icon(self):
+    def test_link_previews_are_skipped_but_rich_embed_images_kept(self):
         from attachments import embed_image_urls
 
-        article = SimpleNamespace(
-            type="article",
-            image=SimpleNamespace(url="x", proxy_url="https://images-ext-2.discordapp.net/external/big.png"),
-            thumbnail=SimpleNamespace(url="y", proxy_url="https://images-ext-2.discordapp.net/external/icon.png"),
-        )
-        self.assertEqual(embed_image_urls(article), ["https://images-ext-2.discordapp.net/external/big.png"])
+        big = SimpleNamespace(url="x", proxy_url="https://images-ext-2.discordapp.net/external/big.png")
+        icon = SimpleNamespace(url="y", proxy_url="https://images-ext-2.discordapp.net/external/icon.png")
+        article = SimpleNamespace(type="article", image=big, thumbnail=icon)
+        self.assertEqual(embed_image_urls(article), [])
+        tweet = SimpleNamespace(type="rich", image=big, thumbnail=icon)
+        self.assertEqual(embed_image_urls(tweet), ["https://images-ext-2.discordapp.net/external/big.png"])
         unproxied = SimpleNamespace(type="image", image=None, thumbnail=SimpleNamespace(url="https://example.com/a.png", proxy_url=None))
         self.assertEqual(embed_image_urls(unproxied), [])
 
@@ -126,6 +126,54 @@ class CollectMessageMediaTests(unittest.TestCase):
         )
         parts, _ = self._collect(message, supports_media_type=lambda t: t.startswith("image/"))
         self.assertEqual(parts, [])
+
+    def test_unsupported_attachment_is_never_downloaded(self):
+        class NoRead(FakeAttachment):
+            async def read(self):
+                raise AssertionError("downloaded unsupported media")
+
+        message = SimpleNamespace(
+            attachments=[NoRead("video/mp4", b"\x00" * 10, filename="v.mp4")], embeds=[], message_snapshots=[]
+        )
+        parts, _ = self._collect(message, supports_media_type=lambda t: t.startswith("image/"))
+        self.assertEqual(parts, [])
+
+        from attachments import MediaValidationError, read_validated_media_attachment
+
+        with self.assertRaises(MediaValidationError):
+            asyncio.run(
+                read_validated_media_attachment(
+                    NoRead("video/mp4", b"\x00", filename="v.mp4"),
+                    source_name="test",
+                    supports_media_type=lambda t: t.startswith("image/"),
+                )
+            )
+
+    def test_large_images_are_downscaled_and_gifs_use_the_middle_frame(self):
+        import config
+        from PIL import Image
+
+        from attachments import validate_image_bytes
+
+        big = io.BytesIO()
+        Image.new("RGB", (3000, 1500), (0, 255, 0)).save(big, format="PNG")
+        image = validate_image_bytes(big.getvalue(), source_name="t", max_side=1024)
+        self.assertEqual(image.size, (1024, 512))
+
+        frames = [Image.new("RGB", (8, 8), color) for color in ((0, 0, 0), (255, 0, 0), (0, 0, 255))]
+        gif = io.BytesIO()
+        frames[0].save(gif, format="GIF", save_all=True, append_images=frames[1:], duration=100)
+        middle = validate_image_bytes(gif.getvalue(), source_name="t")
+        self.assertEqual(middle.getpixel((0, 0)), (255, 0, 0))
+
+        message = SimpleNamespace(attachments=[FakeAttachment("image/png", big.getvalue())], embeds=[], message_snapshots=[])
+        old = config.MAX_IMAGE_INPUT_SIDE
+        config.MAX_IMAGE_INPUT_SIDE = 512
+        try:
+            parts, _ = self._collect(message)
+        finally:
+            config.MAX_IMAGE_INPUT_SIDE = old
+        self.assertEqual(parts[0].size, (512, 256))
 
     def test_text_only_provider_gets_nothing(self):
         message = SimpleNamespace(attachments=[FakeAttachment("image/png", _png_bytes())], embeds=[_gifv_embed()], message_snapshots=[])

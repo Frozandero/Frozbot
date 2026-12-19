@@ -950,6 +950,30 @@ def format_bot_previous_responses(bot_messages: list) -> str:
     return "\n".join(formatted_bot)
 
 
+def summarize_embed_text(
+    embeds: list, max_embeds: int = 2, max_chars: int = 300
+) -> str:
+    """Compact text of link-preview/tweet embeds: author, title, description.
+
+    Cheap to send and keeps what a preview says even when its image is skipped.
+    """
+    pieces = []
+    for embed in list(embeds or [])[:max_embeds]:
+        author = getattr(getattr(embed, "author", None), "name", None)
+        fields = [
+            str(value).strip()
+            for value in (author, getattr(embed, "title", None), getattr(embed, "description", None))
+            if value and str(value).strip()
+        ]
+        if not fields:
+            continue
+        text = " | ".join(" ".join(field.split()) for field in fields)
+        if len(text) > max_chars:
+            text = text[: max_chars - 3].rstrip() + "..."
+        pieces.append(f"[embed: {text}]")
+    return " ".join(pieces)
+
+
 async def resolve_replied_message(message: discord.Message) -> Optional[discord.Message]:
     """Return the message `message` replies to, fetching (and caching) it if needed.
 
@@ -1007,6 +1031,9 @@ async def fetch_replied_message_context(
             message_info += f" (+{len(replied_message.attachments)} attachments)"
         if replied_message.embeds:
             message_info += f" (+{len(replied_message.embeds)} embeds)"
+            embed_text = summarize_embed_text(replied_message.embeds)
+            if embed_text:
+                message_info += f" {embed_text}"
 
         # Build author context
         author_context = build_user_context(replied_message.author)

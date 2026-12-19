@@ -381,6 +381,13 @@ class OpenRouterProvider(LLMProvider):
         )
         self.http_referer = os.getenv("OPENROUTER_HTTP_REFERER") or None
         self.app_title = os.getenv("OPENROUTER_APP_TITLE", "Frozbot") or None
+        # What OPENROUTER_MULTIMODAL_MODELS accept: "image", "video" or both.
+        # Media outside this list is never downloaded or sent.
+        self.multimodal_inputs = {
+            value.strip().lower()
+            for value in os.getenv("OPENROUTER_MULTIMODAL_INPUTS", "image,video").split(",")
+            if value.strip()
+        }
         self.provider_preferences = load_provider_preferences()
         validate_provider_preferences(self.provider_preferences)
         max_tokens = (os.getenv("OPENROUTER_MAX_TOKENS") or "").strip()
@@ -416,8 +423,9 @@ class OpenRouterProvider(LLMProvider):
         normalized_type = mime_type.lower()
         if normalized_type.startswith("audio/"):
             return bool(self.audio_models)
-        if normalized_type.startswith(("image/", "video/")):
-            return bool(self.multimodal_models)
+        kind = normalized_type.split("/", 1)[0]
+        if kind in ("image", "video"):
+            return bool(self.multimodal_models) and kind in self.multimodal_inputs
         return False
 
     def get_client(self):

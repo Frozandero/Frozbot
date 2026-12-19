@@ -48,11 +48,11 @@ Important optional environment:
 - `ASK_ENABLE`, `IMAGINE_ENABLE`, `REQUIRE_EXPLICIT_MENTION`
 - seconds-based cooldown, context-depth, and channel-summary variables in `config.env.example`
 - `ASK_COMMAND_COOLDOWN_SECONDS`, `IMAGINE_COMMAND_COOLDOWN_SECONDS`; deprecated `*_COOLDOWN_MINUTES` env vars are converted to seconds at startup and should not be used in new code
-- `REQUEST_DELAY_SECONDS`, `MAX_CONCURRENT_REQUESTS`, `LOG_LEVEL`, `MAX_IMAGE_ATTACHMENT_BYTES`, `MAX_IMAGE_PIXELS`, `ALLOWED_IMAGE_FORMATS`, `REPLY_MEDIA_MAX_IMAGES`
+- `REQUEST_DELAY_SECONDS`, `MAX_CONCURRENT_REQUESTS`, `LOG_LEVEL`, `MAX_IMAGE_ATTACHMENT_BYTES`, `MAX_IMAGE_PIXELS`, `ALLOWED_IMAGE_FORMATS`, `REPLY_MEDIA_MAX_IMAGES`, `MAX_IMAGE_INPUT_SIDE`
 - `MISTRAL_TEXT_MODELS`, `MISTRAL_VISION_MODELS`, `MISTRAL_TIMEOUT_SECONDS`, `MISTRAL_WEB_SEARCH_ENABLE`, `MISTRAL_SEARCH_MODEL`
 - `ASK_REQUEST_TIMEOUT_SECONDS` bounds ask/retry execution across provider fallbacks (default 180 seconds)
 - `MISTRAL_IMAGE_AGENT_ID` for Mistral `/imagine` support through a Mistral image-generation agent
-- `OPENROUTER_TEXT_MODELS`, `OPENROUTER_MULTIMODAL_MODELS`, `OPENROUTER_AUDIO_MODELS`, `OPENROUTER_IMAGE_MODELS`, `OPENROUTER_TIMEOUT_SECONDS`, `OPENROUTER_REASONING_EFFORT`, `OPENROUTER_MAX_TOKENS`, `OPENROUTER_WEB_SEARCH_ENABLE`, `OPENROUTER_PROVIDER_*` routing
+- `OPENROUTER_TEXT_MODELS`, `OPENROUTER_MULTIMODAL_MODELS`, `OPENROUTER_AUDIO_MODELS`, `OPENROUTER_IMAGE_MODELS`, `OPENROUTER_TIMEOUT_SECONDS`, `OPENROUTER_REASONING_EFFORT`, `OPENROUTER_MULTIMODAL_INPUTS`, `OPENROUTER_MAX_TOKENS`, `OPENROUTER_WEB_SEARCH_ENABLE`, `OPENROUTER_PROVIDER_*` routing
 - `LLM_FALLBACK_PROVIDERS` for the provider fallback chain; `LLM_SUMMARY_PROVIDERS` for a separate summary order
 - `CLOUDFLARE_TEXT_MODELS`, `CLOUDFLARE_SUMMARY_MODEL`, `CLOUDFLARE_REASONING_EFFORT`, `CLOUDFLARE_TIMEOUT_SECONDS`, `CLOUDFLARE_MAX_COMPLETION_TOKENS`, `CLOUDFLARE_WEB_SEARCH_ENABLE`
 - `MAX_AUDIO_ATTACHMENT_BYTES`, `MAX_VIDEO_ATTACHMENT_BYTES`, `ALLOWED_AUDIO_FORMATS`, `ALLOWED_VIDEO_FORMATS`
@@ -107,7 +107,8 @@ Important optional environment:
 - Keep user-visible Discord messages within the 2000-character limit or use attachments/files when appropriate.
 - Keep owner-only commands guarded with `config.is_owner()`.
 - Keep memory behavior channel-scoped. User-targeted memories should use stable Discord user IDs when available while preserving readable display names/usernames in LLM context.
-- Validate image/audio/video inputs through `attachments.py` before model use; do not pass unverified attachment bytes directly to providers.
+- Validate image/audio/video inputs through `attachments.py` before model use; do not pass unverified attachment bytes directly to providers. Pass the provider's `supports_media_type` to `read_validated_media_attachment()` so unsupported media is rejected before download; model-bound images are downscaled to `MAX_IMAGE_INPUT_SIDE` and animated images use their middle frame.
+- Keep media from bloating prompts: only embed images that carry content are fetched (image/gifv/video thumbnails, rich-embed images; not article/link preview images), and `context.summarize_embed_text()` adds a replied-to message's embed author/title/description as one truncated text line instead.
 - Mention chat also sends media the question points at (`handlers._add_referenced_media`): the replied-to message's attachments/embeds/forwards and the question's own GIF/image embeds, capped by `REPLY_MEDIA_MAX_IMAGES`, with a context note naming where the images came from. These are best effort (skipped and logged, never rejecting the request), unlike the user's own attachments. Embed media must only be fetched from Discord's CDN/media proxy (`is_discord_media_url`), never the third-party URL. `context.resolve_replied_message()` caches the fetched message on `message.reference.resolved` so context building reuses it.
 - The OpenRouter SDK silently sends `"provider": null` when the routing object fails its schema (for example `max_price` values must be strings); keep `validate_provider_preferences()` and its regression test.
 - Avoid adding persistent state to globals unless it belongs in `config.py` and has a clear lifecycle.

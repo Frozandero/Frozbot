@@ -12,7 +12,6 @@ import config
 from context import build_ask_context
 from database import is_banned
 from llm import get_llm_client, get_llm_provider
-from llm_providers.base import BinaryMediaPart
 from eleven import get_eleven_client
 from request_queue import (
     RequestType,
@@ -146,20 +145,13 @@ def setup_ask_commands(tree: app_commands.CommandTree, client: discord.Client):
             ):
                 if not attachment:
                     continue
+                provider = get_llm_provider()
+                # Rejects unsupported media before downloading it.
                 media_part = await read_validated_media_attachment(
                     attachment,
                     source_name=f"ask_{media_kind}_attachment",
+                    supports_media_type=provider.supports_media_type if provider else None,
                 )
-                provider = get_llm_provider()
-                media_type = (
-                    media_part.mime_type
-                    if isinstance(media_part, BinaryMediaPart)
-                    else "image/jpeg"
-                )
-                if provider and not provider.supports_media_type(media_type):
-                    raise MediaValidationError(
-                        f"The configured provider does not support {media_kind} input."
-                    )
                 media_parts.append(media_part)
         except MediaValidationError as e:
             await interaction.followup.send(

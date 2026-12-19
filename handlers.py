@@ -17,7 +17,6 @@ import config
 from context import build_ask_context, resolve_replied_message
 from database import is_banned
 from llm import get_llm_client, get_llm_provider
-from llm_providers.base import BinaryMediaPart
 from request_queue import (
     RequestType,
     add_request_to_queue,
@@ -244,24 +243,16 @@ def setup_handlers(client: discord.Client, tree: discord.app_commands.CommandTre
             # Prepare optional multimodal media parts
             media_parts: list = []
             try:
+                provider = get_llm_provider()
                 for attachment in message.attachments:
                     if not is_supported_media_attachment(attachment):
                         continue
+                    # Rejects unsupported media before downloading it.
                     media_part = await read_validated_media_attachment(
                         attachment,
                         source_name="mention_attachment",
+                        supports_media_type=provider.supports_media_type if provider else None,
                     )
-                    provider = get_llm_provider()
-                    media_type = (
-                        media_part.mime_type
-                        if isinstance(media_part, BinaryMediaPart)
-                        else "image/jpeg"
-                    )
-                    if provider and not provider.supports_media_type(media_type):
-                        media_kind = media_type.split("/", 1)[0]
-                        raise MediaValidationError(
-                            f"The configured provider does not support {media_kind} input."
-                        )
                     media_parts.append(media_part)
             except MediaValidationError as e:
                 await message.reply(f"❌ Invalid media attachment: {e}")

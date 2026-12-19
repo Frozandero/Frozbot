@@ -264,5 +264,27 @@ class AskContextDedupeTests(unittest.TestCase):
         self.assertIn("Recent Messages (not already in Recent Channel Messages):", prompt)
 
 
+class EmbedTextSummaryTests(unittest.TestCase):
+    def test_link_preview_text_is_kept_compactly(self):
+        from types import SimpleNamespace
+
+        from context import summarize_embed_text
+
+        tweet = SimpleNamespace(
+            author=SimpleNamespace(name="Someone (@someone)"),
+            title=None,
+            description="line one\n\nline two " + "x" * 500,
+        )
+        gif = SimpleNamespace(author=None, title=None, description=None)
+        article = SimpleNamespace(author=None, title="Big News", description="Short summary.")
+        text = summarize_embed_text([gif, tweet, article])
+        # The GIF has no text and counts toward the two-embed limit.
+        self.assertTrue(text.startswith("[embed: Someone (@someone) | line one line two x"))
+        self.assertLessEqual(len(text), len("[embed: ]") + 300)
+        self.assertNotIn("Big News", text)
+        self.assertEqual(summarize_embed_text([article]), "[embed: Big News | Short summary.]")
+        self.assertEqual(summarize_embed_text([]), "")
+
+
 if __name__ == "__main__":
     unittest.main()

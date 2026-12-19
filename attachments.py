@@ -169,8 +169,14 @@ def validate_image_bytes(
     source_name: str,
     content_type: Optional[str] = None,
     request_id: Optional[str] = None,
+    max_side: Optional[int] = None,
 ) -> Image.Image:
-    """Validate raw image bytes and return a loaded RGB PIL image."""
+    """Validate raw image bytes and return a loaded RGB PIL image.
+
+    Animated images use their middle frame (first frames are often blank or a
+    fade-in). With max_side, the image is downscaled to fit that many pixels
+    on its longest side; vision models bill by resolution.
+    """
     if content_type and not content_type.lower().startswith("image/"):
         raise ImageValidationError("Attachment is not an image.")
 
@@ -207,8 +213,14 @@ def validate_image_bytes(
                 verify_image.verify()
 
             with Image.open(io.BytesIO(image_bytes)) as loaded_image:
+                frame_count = getattr(loaded_image, "n_frames", 1) or 1
+                if frame_count > 1:
+                    loaded_image.seek(frame_count // 2)
                 loaded_image.load()
                 image = loaded_image.convert("RGB")
+            original_size = image.size
+            if max_side and max(image.size) > max_side:
+                image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
     except ImageValidationError:
         raise
     except Image.DecompressionBombError as exc:
@@ -225,6 +237,9 @@ def validate_image_bytes(
             "image_format": image_format,
             "image_width": image.width,
             "image_height": image.height,
+            "original_width": original_size[0],
+            "original_height": original_size[1],
+            "frame_count": frame_count,
             "image_bytes": len(image_bytes),
         },
     )
@@ -258,16 +273,33 @@ async def read_validated_attachment(
     )
 
 
+def model_media_type(content_type: str) -> str:
+    """The media type a model receives: images are always re-encoded as JPEG."""
+    return "image/jpeg" if content_type.startswith("image/") else content_type
+
+
 async def read_validated_media_attachment(
     attachment: object,
     *,
     source_name: str,
     request_id: Optional[str] = None,
+    supports_media_type: Optional[Callable[[str], bool]] = None,
 ) -> object:
-    """Read and validate an image, audio, or video Discord attachment."""
+    """Read and validate an image, audio, or video Discord attachment for a model.
+
+    The provider support check runs before anything is downloaded, and images
+    are downscaled to MAX_IMAGE_INPUT_SIDE.
+    """
     content_type = _attachment_content_type(attachment)
     if not content_type:
         raise MediaValidationError("Attachment has no recognized media type.")
+    if supports_media_type is not None and not supports_media_type(
+        model_media_type(content_type)
+    ):
+        media_kind = content_type.split("/", 1)[0]
+        raise MediaValidationError(
+            f"The configured provider does not support {media_kind} input."
+        )
 
     if content_type.startswith("image/"):
         size = getattr(attachment, "size", None)
@@ -284,6 +316,7 @@ async def read_validated_media_attachment(
             source_name=source_name,
             content_type=content_type,
             request_id=request_id,
+            max_side=config.MAX_IMAGE_INPUT_SIDE,
         )
 
     if content_type.startswith("audio/"):
@@ -319,9 +352,13 @@ async def read_validated_media_attachment(
 # third-party URL, so a message cannot make the bot request arbitrary hosts.
 _DISCORD_MEDIA_HOSTS = {"cdn.discordapp.com", "media.discordapp.net"}
 _DISCORD_PROXY_HOST = re.compile(r"^images-ext-\d+\.discordapp\.net$")
-# Embed types whose thumbnail is the content itself (image/GIF links) or a
-# meaningful preview frame (videos), rather than a small site icon.
+# Which embed images are worth sending. image/gifv: the thumbnail is the content
+# itself (a pasted image or GIF). video: the thumbnail is a preview frame.
+# rich (tweets, bot embeds): the main image is usually the content. Link
+# previews (article/link) are skipped: their image is mostly decorative and
+# their title/description reach the model as text instead.
 _THUMBNAIL_EMBED_TYPES = {"image", "gifv", "video"}
+_MAIN_IMAGE_EMBED_TYPES = {"image", "gifv", "video", "rich"}
 EMBED_MEDIA_FETCH_TIMEOUT_SECONDS = 10
 
 
@@ -342,9 +379,11 @@ def is_discord_media_url(url: Optional[str]) -> bool:
 def embed_image_urls(embed: object) -> list[str]:
     """Return Discord-proxied still-image URLs that show an embed's content."""
     candidates: list[Optional[str]] = []
-    image = getattr(embed, "image", None)
-    candidates.append(getattr(image, "proxy_url", None) or getattr(image, "url", None))
-    if getattr(embed, "type", None) in _THUMBNAIL_EMBED_TYPES:
+    embed_type = getattr(embed, "type", None)
+    if embed_type in _MAIN_IMAGE_EMBED_TYPES:
+        image = getattr(embed, "image", None)
+        candidates.append(getattr(image, "proxy_url", None) or getattr(image, "url", None))
+    if embed_type in _THUMBNAIL_EMBED_TYPES:
         thumbnail = getattr(embed, "thumbnail", None)
         candidates.append(
             getattr(thumbnail, "proxy_url", None) or getattr(thumbnail, "url", None)
@@ -433,8 +472,8 @@ async def collect_message_media(
             if not is_supported_media_attachment(attachment):
                 continue
             content_type = _attachment_content_type(attachment) or ""
-            media_type = "image/jpeg" if content_type.startswith("image/") else content_type
-            if not supported(media_type):
+            # Never download media no configured model can take.
+            if not supported(model_media_type(content_type)):
                 skip(f"unsupported_{content_type.split('/', 1)[0]}")
                 continue
             url = getattr(attachment, "url", None)
@@ -476,6 +515,7 @@ async def collect_message_media(
                                 else None
                             ),
                             request_id=request_id,
+                            max_side=config.MAX_IMAGE_INPUT_SIDE,
                         )
                     )
                     # One image per embed: the main image, else the thumbnail.
