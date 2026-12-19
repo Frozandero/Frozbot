@@ -610,12 +610,14 @@ def _new_toolbox(
     guild: Optional[discord.Guild],
     bot_id: Optional[int],
     question_message_id: Optional[int],
+    client: Optional[discord.Client] = None,
 ) -> tuple[Optional[Any], bool]:
     """(toolbox, brief) for this request's channel.
 
     toolbox is a DiscordToolbox, or None when tools are off. brief is True when
     every provider in the chain can use it: the prompt then leaves out what the
-    tools can fetch (profiles, per-user recent messages, older history).
+    tools can fetch (profiles, per-user recent messages, older history). client
+    lets the toolbox use Discord's message search.
     """
     if not config.TOOLS_DISCORD_ENABLE or channel is None or not hasattr(channel, "history"):
         return None, False
@@ -631,6 +633,7 @@ def _new_toolbox(
         provider, brief = None, False
     toolbox = DiscordToolbox(
         channel,
+        client=client,
         guild=guild,
         bot_user_id=bot_id,
         question_message_id=question_message_id,
@@ -657,7 +660,7 @@ async def build_ask_context(
     memories. Otherwise the full context is sent.
     """
     bot_id = client.user.id if client.user else None
-    toolbox, brief = _new_toolbox(channel, guild, bot_id, getattr(source_message, "id", None))
+    toolbox, brief = _new_toolbox(channel, guild, bot_id, getattr(source_message, "id", None), client)
     label = toolbox.label_for if toolbox is not None else None
     # CHANNEL_CONTEXT_LAST messages are fetched either way: their authors decide
     # whose memories are included, which no tool can fetch.

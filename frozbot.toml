@@ -82,9 +82,9 @@ web_search_enable = true
 [tools]
 # Multi-turn Discord tools (discord_tools.py): context messages are labelled #n
 # and the model may call view_media (a message's images/GIFs), read_messages
-# (older history), search_messages (keyword/author search) and user_messages
-# (a member's profile, memories and recent messages). Read-only, current
-# channel only.
+# (older history), search_messages (keyword/author/filter search over the
+# channel's whole history) and user_messages (a member's profile, memories and
+# newest messages). Read-only, current channel only.
 discord_enable = true
 # With the tools on (and every provider in the chain able to use them), prompts
 # leave out what the tools can fetch: member profiles, per-user recent messages
@@ -99,6 +99,8 @@ max_rounds = 5
 max_calls = 8
 max_images = 4
 read_max_messages = 20
-# Messages scanned by search_messages/user_messages. 500 took ~2.5 s in a busy
-# channel (about a day of history); 2000 took ~21 s because of rate limits.
+# search_messages/user_messages use Discord's message search (whole channel
+# history, ~0.3-0.5 s). Only when that is unavailable (index not ready, errors)
+# do they scan this many of the newest messages instead. 500 took ~2.5 s in a
+# busy channel (about a day of history); 2000 took ~21 s because of rate limits.
 search_scan_messages = 500

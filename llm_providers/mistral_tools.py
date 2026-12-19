@@ -54,14 +54,31 @@ async def read_messages(before: str = "", around: str = "", count: int = 10) -> 
 
 
 @agents.tool(model_access="direct")
-async def search_messages(query: str = "", user: str = "", limit: int = 10) -> str:
-    """Search this Discord channel's earlier messages for all words of query, optionally only from one user (name, @username or id). Returns labelled matches, newest first."""
-    return await _run_toolbox("search_messages", query=query, user=user or None, limit=limit)
+async def search_messages(
+    query: str = "",
+    user: str = "",
+    has: str = "",
+    mentions: str = "",
+    pinned: bool = False,
+    limit: int = 10,
+    offset: int = 0,
+) -> str:
+    """Search this Discord channel's whole history; give at least one of: words in query, an author in user (name, @username or id), has (image, video, file, link or embed), mentions (a user the message mentions), pinned=true. Returns labelled matches, newest first, with the total; limit 1-25, offset skips matches for the next page."""
+    return await _run_toolbox(
+        "search_messages",
+        query=query,
+        user=user or None,
+        has=has or None,
+        mentions=mentions or None,
+        pinned=pinned,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @agents.tool(model_access="direct")
 async def user_messages(user: str, count: int = 5) -> str:
-    """Show a server member's profile and their recent messages in this channel. user is a name, @username, mention or id."""
+    """Show a server member's profile and their newest messages in this channel. user is a name, @username, mention or id."""
     return await _run_toolbox("user_messages", user=user, count=count)
 
 

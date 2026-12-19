@@ -262,6 +262,273 @@ class DiscordToolboxTests(unittest.TestCase):
         self.assertIn("short on purpose", self._toolbox(brief=True).instructions(images=True))
 
 
+CHANNEL_ID = 77
+GUILD_ID = 500
+USERS = {user.id: user for user in (ALICE, BOB, BOT)}
+
+
+def _raw(message_id, author, content="", channel_id=CHANNEL_ID, attachments=()):
+    """A message as Discord's search endpoint returns it (raw JSON)."""
+    return {
+        "id": str(message_id),
+        "channel_id": str(channel_id),
+        "author": {"id": str(author.id), "username": author.name},
+        "content": content,
+        "attachments": [{"filename": name} for name in attachments],
+        "embeds": [],
+        "hit": True,
+    }
+
+
+def _found(*raws, total=None):
+    return {
+        "doing_deep_historical_index": False,
+        "total_results": len(raws) if total is None else total,
+        "messages": [[raw] for raw in raws],
+    }
+
+
+NOT_INDEXED = {"message": "Index not yet available. Try again later", "code": 110000, "documents_indexed": 0, "retry_after": 5}
+
+
+def _http_error(status, code=0):
+    import discord
+
+    return discord.HTTPException(SimpleNamespace(status=status, reason="error"), {"message": "error", "code": code})
+
+
+class FakeHTTP:
+    """client.http: request(Route, params=...) replays canned responses (no network)."""
+
+    def __init__(self, *responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    async def request(self, route, *, params=None):
+        self.calls.append({"method": route.method, "path": route.path, "url": route.url, "params": list(params)})
+        response = self.responses.pop(0)
+        if isinstance(response, BaseException):
+            raise response
+        return response
+
+
+class FakeState:
+    """client._connection.create_message: builds a message object from raw JSON."""
+
+    def __init__(self, files):
+        self.files = files  # filename -> FakeAttachment
+        self.channels = []
+
+    def create_message(self, *, channel, data):
+        self.channels.append(channel)
+        attachments = [self.files[a["filename"]] for a in data.get("attachments", [])]
+        return _msg(int(data["id"]), USERS[int(data["author"]["id"])], data["content"], attachments)
+
+
+def _params(call, key):
+    return [value for name, value in call["params"] if name == key]
+
+
+@unittest.skipUnless(HAS_DEPS, "discord.py and Pillow are required")
+class DiscordSearchTests(unittest.TestCase):
+    """search_messages/user_messages through GET /guilds/{guild_id}/messages/search."""
+
+    def setUp(self):
+        self.image = FakeAttachment("image/png", _png(), "tate.png")
+        self.old = _msg(3, BOB, "Tate in 2025", [self.image])  # far outside the scan window
+        self.messages = [
+            self.old,
+            _msg(10, ALICE, "old talk about pizza"),
+            _msg(11, BOB, "pineapple pizza is fine actually"),
+            _msg(15, BOB, "what did bob say about Tate @FrankBot"),
+        ]
+        self.channel = FakeChannel(self.messages)
+        self.channel.id = CHANNEL_ID
+
+        async def fetch_member(user_id):
+            return USERS[user_id]
+
+        self.guild = SimpleNamespace(
+            id=GUILD_ID,
+            members=[ALICE, BOB, BOT],
+            get_member=USERS.get,
+            get_member_named=lambda name: None,
+            fetch_member=fetch_member,
+        )
+        self.state = FakeState({"tate.png": self.image})
+        memories = patch("discord_tools.get_user_memories", return_value=[])  # no database
+        memories.start()
+        self.addCleanup(memories.stop)
+
+    def _toolbox(self, *responses, **kwargs):
+        from discord_tools import DiscordToolbox
+
+        self.http = FakeHTTP(*responses)
+        client = SimpleNamespace(http=self.http, _connection=self.state)
+        kwargs.setdefault("question_message_id", 15)
+        return DiscordToolbox(self.channel, client=client, guild=self.guild, bot_user_id=BOT.id, **kwargs)
+
+    def run_tool(self, toolbox, name, **arguments):
+        return asyncio.run(toolbox.run(name, arguments))
+
+    def run_without_waiting(self, toolbox, name, **arguments):
+        import discord_tools
+
+        waits = []
+
+        async def sleep(seconds):
+            waits.append(seconds)
+
+        with patch.object(discord_tools.asyncio, "sleep", sleep):
+            return self.run_tool(toolbox, name, **arguments), waits
+
+    def _scanned(self):
+        return [c for c in self.channel.history_calls if c["before"] is None and c["around"] is None]
+
+    def test_search_maps_arguments_and_pages_through_the_whole_channel(self):
+        toolbox = self._toolbox(
+            _found(_raw(3, BOB, "Tate in 2025", attachments=["tate.png"]), _raw(9, ALICE, "Tate again"), total=29)
+        )
+        result = self.run_tool(
+            toolbox, "search_messages", query="  Tate ", user="bob", has="images", mentions="<@1>",
+            pinned=True, limit=50, offset=3,
+        )
+        call = self.http.calls[0]
+        self.assertEqual((call["method"], call["path"]), ("GET", "/guilds/{guild_id}/messages/search"))
+        self.assertIn(f"/guilds/{GUILD_ID}/messages/search", call["url"])
+        self.assertEqual(_params(call, "content"), ["Tate"])
+        self.assertEqual(_params(call, "author_id"), [BOB.id])
+        self.assertEqual(_params(call, "mentions"), [ALICE.id])
+        self.assertEqual(_params(call, "has"), ["image"])
+        self.assertEqual(_params(call, "pinned"), ["true"])
+        self.assertEqual(_params(call, "limit"), [25])  # Discord's page size
+        self.assertEqual(_params(call, "offset"), [3])
+        self.assertEqual(_params(call, "max_id"), [15])  # only messages before the question
+        self.assertIn("29 matches in this channel, newest first; showing 4-5; next page: offset=28:", result.text)
+        self.assertIn("Bobby (@bob): Tate in 2025 (+1 image)", result.text)
+        self.assertEqual(self._scanned(), [])  # no history scan, not even to resolve "bob"
+        self.assertEqual(self.state.channels, [self.channel, self.channel])
+
+    def test_search_results_work_with_view_media_and_read_messages(self):
+        toolbox = self._toolbox(_found(_raw(3, BOB, "Tate in 2025", attachments=["tate.png"])))
+        result = self.run_tool(toolbox, "search_messages", query="Tate")
+        self.assertIn("1 matches in this channel, newest first:", result.text)
+        self.assertIn("#1 [", result.text)
+
+        shown = self.run_tool(toolbox, "view_media", ref="#1")
+        self.assertEqual(len(shown.images), 1)
+        self.assertEqual(self.channel.fetches, [])  # the search result was cached
+        self.run_tool(toolbox, "read_messages", around="#1", count=3)
+        self.assertEqual(self.channel.history_calls[-1]["around"].id, 3)
+
+    def test_channel_id_is_always_sent_and_other_channels_are_dropped(self):
+        toolbox = self._toolbox(
+            _found(_raw(9, ALICE, "Tate elsewhere", channel_id=CHANNEL_ID + 1), _raw(8, ALICE, "Tate here")),
+            _found(_raw(11, BOB, "pineapple pizza is fine actually")),
+            _found(),
+            _found(_raw(11, BOB, "pineapple pizza is fine actually"), total=40),
+        )
+        result = self.run_tool(toolbox, "search_messages", query="Tate")
+        self.assertIn("Tate here", result.text)
+        self.assertNotIn("elsewhere", result.text)
+        self.run_tool(toolbox, "search_messages", user="bob")
+        self.assertIn("No matches", self.run_tool(toolbox, "search_messages", has="link").text)
+        self.run_tool(toolbox, "user_messages", user="bob")
+        self.assertEqual(len(self.http.calls), 4)
+        for call in self.http.calls:
+            self.assertEqual(_params(call, "channel_id"), [CHANNEL_ID])
+            self.assertEqual(_params(call, "include_nsfw"), ["true"])
+
+    def test_user_messages_searches_by_author(self):
+        toolbox = self._toolbox(_found(_raw(11, BOB, "pineapple pizza is fine actually"), _raw(3, BOB, "Tate in 2025"), total=40))
+        result = self.run_tool(toolbox, "user_messages", user="bob", count=2)
+        call = self.http.calls[0]
+        self.assertEqual(_params(call, "author_id"), [BOB.id])
+        self.assertEqual((_params(call, "limit"), _params(call, "offset")), ([2], [0]))
+        self.assertEqual(_params(call, "content"), [])
+        self.assertIn("Bobby (@bob) [id:2]", result.text)
+        self.assertIn("2 of their 40 messages in this channel, newest first (more: search_messages", result.text)
+        self.assertIn("Tate in 2025", result.text)
+        self.assertEqual(self._scanned(), [])
+
+    def test_index_not_ready_retries_then_falls_back_to_the_scan(self):
+        toolbox = self._toolbox(NOT_INDEXED, NOT_INDEXED)
+        result, waits = self.run_without_waiting(toolbox, "search_messages", query="pizza")
+        self.assertEqual(len(self.http.calls), 2)
+        self.assertEqual(waits, [2.0])  # retry_after 5, capped
+        self.assertIn("2 matches (searched the last 4 messages, back to", result.text)
+        self.assertIn("pineapple pizza", result.text)
+        # Search stays off for the rest of the request.
+        self.run_tool(toolbox, "user_messages", user="bob")
+        self.assertEqual(len(self.http.calls), 2)
+        self.assertEqual(len(self._scanned()), 1)
+
+    def test_index_not_ready_then_ready_uses_the_search(self):
+        toolbox = self._toolbox(dict(NOT_INDEXED, retry_after=0), _found(_raw(3, BOB, "Tate in 2025")))
+        result, waits = self.run_without_waiting(toolbox, "search_messages", query="Tate")
+        self.assertEqual(waits, [0.5])  # retry_after 0: a short pause
+        self.assertIn("1 matches in this channel", result.text)
+        self.assertEqual(self._scanned(), [])
+
+    def test_errors_retry_then_fall_back_to_the_scan(self):
+        toolbox = self._toolbox(_http_error(500), TimeoutError())
+        result, waits = self.run_without_waiting(toolbox, "user_messages", user="bob", count=1)
+        self.assertEqual((len(self.http.calls), waits), (2, [0.5]))
+        self.assertIn("Recent messages in this channel, newest first (searched the last 4 messages", result.text)
+        self.assertIn("pineapple pizza", result.text)
+        self.assertNotIn("what did bob say", result.text)  # the question is skipped
+
+        # A client error does not fix itself: no retry.
+        toolbox = self._toolbox(_http_error(403, 50001))
+        result, waits = self.run_without_waiting(toolbox, "search_messages", query="Tate")
+        self.assertEqual((len(self.http.calls), waits), (1, []))
+        self.assertIn("Tate in 2025", result.text)
+        self.assertIn("searched the last 4 messages", result.text)
+
+    def test_no_guild_or_client_scans_without_calling_search(self):
+        from discord_tools import DiscordToolbox
+
+        toolbox = self._toolbox()
+        toolbox.guild = None  # e.g. a DM
+        self.assertIn("pineapple", self.run_tool(toolbox, "search_messages", query="pizza").text)
+        no_client = DiscordToolbox(self.channel, guild=self.guild, question_message_id=15)
+        self.assertIn("pineapple", self.run_tool(no_client, "search_messages", query="pizza").text)
+        self.assertEqual(self.http.calls, [])
+
+    def test_filters_are_validated_and_pinned_false_is_ignored(self):
+        toolbox = self._toolbox(_found())
+        self.assertIn("Unknown has value 'gifs'", self.run_tool(toolbox, "search_messages", has="gifs").text)
+        self.assertIn("Give a query", self.run_tool(toolbox, "search_messages", pinned=False).text)
+        self.assertIn("No member matching", self.run_tool(toolbox, "search_messages", mentions="carol").text)
+        self.run_tool(toolbox, "search_messages", query="pizza", pinned="false", has="link, files")
+        self.assertEqual(len(self.http.calls), 1)
+        self.assertEqual(_params(self.http.calls[0], "pinned"), [])
+        self.assertEqual(_params(self.http.calls[0], "has"), ["link", "file"])
+
+    def test_scan_fallback_applies_filters_and_offset(self):
+        from discord_tools import DiscordToolbox
+
+        pinned = _msg(12, ALICE, "rules: be nice <@2>")
+        pinned.pinned = True
+        pinned.raw_mentions = [BOB.id]
+        self.channel = FakeChannel([*self.messages, pinned])
+        toolbox = DiscordToolbox(self.channel, question_message_id=15)  # no client: scan
+
+        result = self.run_tool(toolbox, "search_messages", query="pizza", limit=1)
+        self.assertIn("2 matches (searched the last 5 messages, back to", result.text)
+        self.assertIn("showing 1-1; next page: offset=1:", result.text)
+        self.assertIn("pineapple", result.text)
+        result = self.run_tool(toolbox, "search_messages", query="pizza", limit=1, offset=1)
+        self.assertIn("showing 2-2:", result.text)
+        self.assertIn("old talk", result.text)
+        self.assertIn("No more matches", self.run_tool(toolbox, "search_messages", query="pizza", offset=5).text)
+        self.assertIn("rules: be nice", self.run_tool(toolbox, "search_messages", pinned=True).text)
+        self.assertIn("rules: be nice", self.run_tool(toolbox, "search_messages", mentions="bob").text)
+        result = self.run_tool(toolbox, "search_messages", has="image")
+        self.assertIn("Tate in 2025", result.text)
+        self.assertNotIn("pizza", result.text)
+
+
 @unittest.skipUnless(HAS_DEPS, "discord.py and Pillow are required")
 class ContextLabelTests(unittest.TestCase):
     def test_context_lines_use_tool_labels_and_media_kinds(self):

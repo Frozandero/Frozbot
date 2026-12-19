@@ -117,6 +117,7 @@ def _retry_toolbox(interaction: discord.Interaction, refs: Optional[dict]):
     provider = get_llm_provider()
     return DiscordToolbox(
         interaction.channel,
+        client=interaction.client,
         guild=interaction.guild,
         bot_user_id=getattr(getattr(interaction.client, "user", None), "id", None),
         supports_media_type=provider.supports_media_type if provider else None,
