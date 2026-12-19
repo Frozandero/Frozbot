@@ -738,6 +738,9 @@ class DiscordToolbox:
                     member = None
             if member is not None:
                 return member
+            for author in self._seen_authors():
+                if getattr(author, "id", None) == user_id:
+                    return author
             for message in await self._scan():
                 if getattr(message.author, "id", None) == user_id:
                     return message.author
@@ -749,11 +752,23 @@ class DiscordToolbox:
             if member is not None:
                 return member
         wanted = name.casefold()
-        # Members first; history is scanned only for someone who is not one.
+        # Members first, then authors of messages already shown in this request
+        # (a search hit may be years old, its author long gone); history is
+        # scanned only when neither knows the name.
         user = _match_name(wanted, list(getattr(self.guild, "members", None) or []))
+        if user is None:
+            user = _match_name(wanted, self._seen_authors())
         if user is None:
             user = _match_name(wanted, [message.author for message in await self._scan()])
         return user
+
+    def _seen_authors(self) -> list:
+        """Authors of the messages this request has labelled or fetched so far."""
+        return [
+            message.author
+            for message in self._messages.values()
+            if getattr(message, "author", None) is not None
+        ]
 
     def _format(self, message: Any) -> str:
         label = self.label(message.id, message)

@@ -228,6 +228,17 @@ class DiscordToolboxTests(unittest.TestCase):
         self.assertEqual(fetched, [BOB.id])
         self.assertIn("Bobby (@bob) [id:2]", result.text)
 
+    def test_names_resolve_from_messages_already_shown(self):
+        # A search hit can be far older than the fallback scan reaches, and its
+        # author may have left: the name the model just read must still resolve.
+        toolbox = self._toolbox()
+        carol = _user(7, "carol", "Carol")
+        toolbox.label(900, _msg(900, carol, "ancient message"))
+        before = len(self.channel.history_calls)
+        self.assertIs(asyncio.run(toolbox._resolve_user("Carol")), carol)
+        self.assertIs(asyncio.run(toolbox._resolve_user("7" * 17)), None)
+        self.assertEqual(len(self.channel.history_calls) - before, 1)  # only the unknown id scanned
+
     def test_user_messages_includes_channel_memories(self):
         import discord_tools
 
