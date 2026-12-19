@@ -70,7 +70,8 @@ class SettingsFileTests(unittest.TestCase):
         result = apply_settings_file(DEFAULT_SETTINGS_FILE, environ)
         self.assertEqual(result.path, DEFAULT_SETTINGS_FILE)
         self.assertEqual(environ["LLM_PROVIDER"], "openrouter")
-        self.assertEqual(environ["LLM_FALLBACK_PROVIDERS"], "cloudflare,mistral")
+        self.assertEqual(environ["LLM_FALLBACK_PROVIDERS"], "cloudflare")
+        self.assertEqual(environ["LLM_SUMMARY_PROVIDERS"], "openrouter,cloudflare")
         self.assertEqual(environ["OPENROUTER_PROVIDER_MAX_PRICE_PROMPT"], "0.05")
         self.assertFalse(any(k.endswith(("_KEY", "_TOKEN")) for k in environ))
 

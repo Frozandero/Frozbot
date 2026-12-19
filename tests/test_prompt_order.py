@@ -22,7 +22,6 @@ HAS_CONTEXT_DEPS = all(
     for module in ("better_profanity", "discord", "dotenv")
 )
 HAS_OPENROUTER = importlib.util.find_spec("openrouter") is not None
-HAS_MISTRAL = importlib.util.find_spec("mistralai") is not None
 
 EMOJIS = ["pog", "KEKW", "sadge", "Alpha_wave"]
 
@@ -223,33 +222,6 @@ def _cloudflare_reply(content=None, tool_calls=None, cached=None):
     if tool_calls:
         message["tool_calls"] = tool_calls
     return {"choices": [{"index": 0, "message": message}], "usage": usage}
-
-
-def _mistral_instructions(context_string, toolbox, allow_search=True):
-    """Run MistralProvider.generate_response with a fake SDK; return the agent instructions."""
-    from mistralai import agents
-
-    from llm_providers.mistral import MistralProvider
-
-    captured = {}
-
-    def make_agent(**kwargs):
-        captured.update(kwargs)
-
-        async def run(content):
-            return agents.Completed(session_id="s", turn_id="t", cursor="c", text="ok", output="ok")
-
-        return SimpleNamespace(
-            start_session=AsyncMock(return_value=SimpleNamespace(run=run, cancel=AsyncMock()))
-        )
-
-    provider = MistralProvider("key", text_models=["ministral-14b-latest"])
-    provider._client = SimpleNamespace()
-    with patch.object(agents, "Agent", side_effect=make_agent):
-        text, _ = asyncio.run(
-            provider.generate_response("q", context_string, allow_search=allow_search, toolbox=toolbox)
-        )
-    return text, captured["instructions"]
 
 
 class PlaceInstructionsTests(unittest.TestCase):
@@ -481,33 +453,6 @@ class ChatAgentPromptOrderTests(unittest.TestCase):
         self.assertTrue(calls[0]["messages"][0]["content"].startswith("You are summarizing"))
         self.assertNotIn("web_search", calls[0]["messages"][0]["content"])
         self.assertNotIn("tools", calls[0])
-
-
-@unittest.skipUnless(HAS_CONTEXT_DEPS and HAS_PIL and HAS_MISTRAL, "context, Pillow and mistralai are required")
-class MistralPromptOrderTests(unittest.TestCase):
-    def test_mistral_requests_share_the_fixed_prefix(self):
-        from llm_providers.web_search import SEARCH_INSTRUCTIONS
-
-        first, second = _two_requests()
-        systems = []
-        for context_string in (first, second):
-            text, instructions = _mistral_instructions(context_string, FakeToolbox())
-            self.assertEqual(text, "ok")
-            systems.append(instructions)
-        shared = os.path.commonprefix(systems)
-        for fixed in (SEARCH_INSTRUCTIONS, "FAKE TOOL INSTRUCTIONS images=False.", "Guild Custom Emojis: :Alpha_wave:"):
-            self.assertIn(fixed, shared)
-        self.assertGreaterEqual(len(shared), _fixed_end(systems[0]))
-        self.assertLess(systems[0].index("FAKE TOOL INSTRUCTIONS"), systems[0].index("Guild Custom Emojis:"))
-        self.assertNotIn("Current UTC date", systems[0])
-
-    def test_mistral_old_format_context_still_works(self):
-        from llm_providers.web_search import SEARCH_INSTRUCTIONS
-
-        text, instructions = _mistral_instructions(OLD_CONTEXT, FakeToolbox())
-        self.assertEqual(text, "ok")
-        self.assertTrue(instructions.startswith(OLD_PERSONA + SEARCH_INSTRUCTIONS))
-        self.assertTrue(instructions.endswith("\n\n" + OLD_UNTRUSTED))
 
 
 @unittest.skipUnless(

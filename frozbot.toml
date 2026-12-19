@@ -13,12 +13,13 @@
 # first walks its own model list below. Options: gemini, mistral, xai,
 # openrouter, cloudflare.
 provider = "openrouter"
-fallback_providers = ["cloudflare", "mistral"]
-# Channel summaries get their own order so they don't spend the OpenRouter key.
-summary_providers = ["cloudflare", "mistral"]
+fallback_providers = ["cloudflare"]
+# Channel summaries may use their own order; here they follow the same one
+# (DeepSeek first, Cloudflare when the OpenRouter key's daily limit is spent).
+summary_providers = ["openrouter", "cloudflare"]
 
 [openrouter]
-# DeepSeek V4.1 Flash for text and image input. The API key has a $0.002 daily
+# DeepSeek V4.1 Flash for text and image input. The API key has a small daily
 # limit set on OpenRouter; once it is spent, Cloudflare answers until 00:00 UTC.
 text_models = ["deepseek/deepseek-v4.1-flash-1214"]
 multimodal_models = ["deepseek/deepseek-v4.1-flash-1214"]
@@ -65,18 +66,6 @@ summary_model = "@cf/google/gemma-4-26b-a4b-it"
 timeout_seconds = 45
 max_completion_tokens = 2048
 # Web search is a tool backed by Mistral's hosted search (needs MISTRAL_API_KEY).
-web_search_enable = true
-
-[mistral]
-# Used as the fallback provider. Owner-approved models only, tried in order.
-text_models = [
-  "ministral-14b-latest",
-  "ministral-8b-latest",
-  "ministral-3b-latest",
-  "open-mistral-nemo",
-  "open-mistral-7b",
-  "codestral-latest",
-]
 web_search_enable = true
 
 [tools]
