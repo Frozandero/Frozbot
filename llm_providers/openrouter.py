@@ -449,7 +449,9 @@ class OpenRouterProvider(LLMProvider):
             {"role": "user", "content": user_content},
         ]
         actual_model: Optional[str] = None
-        endpoints: list[str] = []
+        # The SDK drops the response's "provider" field; generation ids can be
+        # looked up at /api/v1/generation to see which endpoint served a call.
+        generation_ids: list[str] = []
         text: Optional[str] = None
         for round_number in range(MAX_TOOL_ROUNDS):
             offer_tools = allow_search and round_number < MAX_TOOL_ROUNDS - 1
@@ -479,9 +481,9 @@ class OpenRouterProvider(LLMProvider):
             if isinstance(round_cost, (int, float)):
                 cost = (cost or 0.0) + round_cost
             actual_model = _get_value(response, "model") or actual_model
-            endpoint = _get_value(response, "provider")
-            if endpoint and str(endpoint) not in endpoints:
-                endpoints.append(str(endpoint))
+            generation_id = _get_value(response, "id")
+            if generation_id:
+                generation_ids.append(str(generation_id))
 
             choices = _get_value(response, "choices") or []
             message = _get_value(choices[0], "message") if choices else None
@@ -504,7 +506,7 @@ class OpenRouterProvider(LLMProvider):
                 "request_id": request_id,
                 "provider": self.provider_name,
                 "model": actual_model,
-                "endpoint_providers": endpoints,
+                "generation_ids": generation_ids,
                 "cost_usd": cost,
                 **session.log_fields(),
             },

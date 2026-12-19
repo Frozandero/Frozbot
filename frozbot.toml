@@ -35,18 +35,20 @@ web_search_enable = true
 [openrouter.provider]
 # OpenRouter provider routing: cheapest eligible endpoint first, falling back
 # through the rest. require_parameters keeps only endpoints that support tools
-# and the reasoning setting. zdr/data_collection keep Discord messages on
-# zero-data-retention endpoints that don't train on them.
+# and the reasoning setting. data_collection = "deny" skips endpoints that
+# train on prompts. zdr is off so Relace Prime (not zero-data-retention, but
+# the cheapest endpoint) is allowed; set zdr = true to require ZDR endpoints.
 sort = "price"
 allow_fallbacks = true
 require_parameters = true
 data_collection = "deny"
-zdr = true
+zdr = false
 # Optional: only = ["modelrun/fp4", "dekallm"]  (endpoint tags from OpenRouter)
 
 [openrouter.provider.max_price]
-# USD per million tokens. With zdr this leaves ModelRun fp4, DekaLLM, Fireworks
-# spot/flex and Pearl Research fp4 (2026-12-19).
+# USD per million tokens. On 2026-12-19 this leaves Relace Prime ($0.02/$0.10)
+# first, then the ZDR endpoints ModelRun fp4, DekaLLM, Fireworks spot/flex and
+# Pearl Research fp4.
 prompt = 0.05
 completion = 0.30
 
