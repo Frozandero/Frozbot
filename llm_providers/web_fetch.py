@@ -418,8 +418,12 @@ class BrowserRenderer:
         if not final_url.startswith(("http://", "https://")):
             final_url = url
         title = meta.get("title") if isinstance(meta.get("title"), str) else ""
-        browser_ms = str(lowered.get("x-browser-ms-used", "")).strip()
-        fields = {"browser_ms": int(browser_ms) if browser_ms.isdigit() else None}
+        try:
+            # Sent as a decimal, e.g. "1138.537109375".
+            browser_ms = int(float(lowered.get("x-browser-ms-used", "")))
+        except (TypeError, ValueError):
+            browser_ms = None
+        fields = {"browser_ms": browser_ms}
         return " ".join(title.split())[:200], final_url, html, fields
 
 

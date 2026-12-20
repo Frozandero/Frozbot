@@ -279,7 +279,7 @@ class RenderedFetchTests(unittest.TestCase):
     def _page(self, html=None, **meta):
         meta = {"status": 200, "finalUrl": "https://example.com/app", "title": "Scores  today", **meta}
         self._answer(
-            200, {"X-Browser-Ms-Used": "2400"}, success=True, result=html or self.RENDERED, meta=meta
+            200, {"x-browser-ms-used": "2400.537109375"}, success=True, result=html or self.RENDERED, meta=meta
         )
 
     def _fetch(self, url="https://example.com/start", env=None):
