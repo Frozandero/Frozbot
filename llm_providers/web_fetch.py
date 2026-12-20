@@ -13,10 +13,19 @@ checked before it is requested:
 
 The page is reduced to its main text (trafilatura when installed, a plain tag
 stripper otherwise) and cut to WEB_FETCH_MAX_CHARS.
+
+With WEB_FETCH_RENDER=cloudflare the page is first loaded in a headless browser
+on Cloudflare's network (Browser Run "content" quick action), so pages that
+build their content with JavaScript are readable. The browser runs at
+Cloudflare, never on this host, and the URL still has to pass check_url. The
+direct download above is the fallback whenever the browser is rate limited,
+out of its daily allowance, refused or fails.
 """
 
 import asyncio
+import datetime
 import ipaddress
+import json
 import logging
 import os
 import re
@@ -36,6 +45,14 @@ MAX_BYTES = 2_000_000
 DEFAULT_MAX_CHARS = 6000
 DEFAULT_TIMEOUT_SECONDS = 12.0
 DEFAULT_USER_AGENT = "Mozilla/5.0 (compatible; web_fetch/1.0)"
+# Browser rendering (Cloudflare Browser Run). The Workers Free plan allows one
+# quick action every 10 seconds and 10 minutes of browser time per UTC day.
+RENDER_API = "https://api.cloudflare.com/client/v4/accounts/{account_id}/browser-rendering/content"
+DEFAULT_RENDER_INTERVAL_SECONDS = 10.0
+DEFAULT_RENDER_TIMEOUT_SECONDS = 20.0
+RENDER_NAVIGATION_TIMEOUT_MS = 10000
+RENDER_MAX_BYTES = 8_000_000
+RENDER_DENIED_HOLD_SECONDS = 3600.0
 REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 HTML_TYPES = ("text/html", "application/xhtml+xml")
 OTHER_TEXT_TYPES = (
@@ -247,6 +264,11 @@ def extract_text(body: bytes, content_type: str, charset: Optional[str], url: st
         decoded = body.decode(charset or "utf-8", errors="replace")
     except LookupError:
         decoded = body.decode("utf-8", errors="replace")
+    return text_from_markup(decoded, content_type, url)
+
+
+def text_from_markup(decoded: str, content_type: str, url: str) -> tuple[str, str]:
+    """Return (title, text) for page source that is already a string."""
     if content_type not in HTML_TYPES and "<html" not in decoded[:2000].lower():
         return "", _tidy(decoded)
     title = _html_title(decoded)
@@ -276,23 +298,183 @@ def extract_text(body: bytes, content_type: str, charset: Optional[str], url: st
     return title, _tidy(text)
 
 
+class RenderUnavailable(Exception):
+    """The browser did not produce the page; the message is a reason for the log."""
+
+
+def render_backend() -> str:
+    """WEB_FETCH_RENDER: "cloudflare" or "off" (default)."""
+    value = os.getenv("WEB_FETCH_RENDER", "off").strip().lower()
+    return value if value == "cloudflare" else "off"
+
+
+def _seconds_to_utc_midnight() -> float:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    tomorrow = (now + datetime.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return (tomorrow - now).total_seconds()
+
+
+async def render_request(endpoint: str, token: str, payload: dict, timeout: float) -> tuple[int, dict, bytes]:
+    """POST one quick action; returns (status, headers, body capped at RENDER_MAX_BYTES + 1)."""
+    import aiohttp
+
+    async with aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=timeout), cookie_jar=aiohttp.DummyCookieJar()
+    ) as session:
+        async with session.post(
+            endpoint, json=payload, headers={"Authorization": "Bearer " + token}
+        ) as response:
+            chunks: list[bytes] = []
+            size = 0
+            async for chunk in response.content.iter_chunked(65536):
+                chunks.append(chunk)
+                size += len(chunk)
+                if size > RENDER_MAX_BYTES:
+                    break
+            return response.status, dict(response.headers), b"".join(chunks)
+
+
+class BrowserRenderer:
+    """Loads pages in Cloudflare's headless browser, within the plan's limits.
+
+    `ready_at` is the earliest moment (time.monotonic) the next request may be
+    sent: one request per WEB_FETCH_RENDER_INTERVAL_SECONDS, longer after a 429,
+    until the next UTC day once the daily browser time is used up, and an hour
+    when the token is refused.
+    """
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic):
+        self.clock = clock
+        self.ready_at = 0.0
+        self.hold_reason = "rate limit"
+
+    def hold(self, seconds: float, reason: str) -> None:
+        until = self.clock() + seconds
+        if until > self.ready_at:
+            self.ready_at = until
+            self.hold_reason = reason
+
+    async def render(self, url: str) -> tuple[str, str, str, dict]:
+        """Return (title, final_url, html, log_fields) or raise RenderUnavailable."""
+        token = os.getenv("WEB_FETCH_RENDER_API_TOKEN") or os.getenv("CLOUDFLARE_API_TOKEN") or ""
+        account_id = os.getenv("CLOUDFLARE_ACCOUNT_ID") or ""
+        if not token or not account_id:
+            raise RenderUnavailable("no Cloudflare credentials")
+        if self.clock() < self.ready_at:
+            raise RenderUnavailable(self.hold_reason)
+        interval = _env_number(
+            "WEB_FETCH_RENDER_INTERVAL_SECONDS", DEFAULT_RENDER_INTERVAL_SECONDS, 0, 3600
+        )
+        # Reserved before the request is sent, so a second fetch that arrives
+        # while this one is loading goes straight to the direct download.
+        self.hold(interval, "rate limit")
+        timeout = _env_number("WEB_FETCH_RENDER_TIMEOUT_SECONDS", DEFAULT_RENDER_TIMEOUT_SECONDS, 5, 60)
+        payload = {
+            "url": url,
+            "gotoOptions": {"waitUntil": "networkidle2", "timeout": RENDER_NAVIGATION_TIMEOUT_MS},
+            # A page that never goes idle is still returned as far as it got.
+            "bestAttempt": True,
+            "rejectResourceTypes": ["image", "media", "font"],
+        }
+        try:
+            status, headers, body = await render_request(
+                RENDER_API.format(account_id=account_id), token, payload, timeout
+            )
+        except asyncio.TimeoutError:
+            raise RenderUnavailable("browser timeout") from None
+        except Exception as exc:
+            raise RenderUnavailable(f"browser request failed ({type(exc).__name__})") from None
+        lowered = {str(key).lower(): value for key, value in headers.items()}
+        if len(body) > RENDER_MAX_BYTES:
+            raise RenderUnavailable("rendered page too large")
+        try:
+            data = json.loads(body)
+        except ValueError:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        if status == 429:
+            message = " ".join(
+                str(error.get("message", "")) for error in data.get("errors") or [] if isinstance(error, dict)
+            ).lower()
+            if "today" in message or "time limit" in message:
+                self.hold(_seconds_to_utc_midnight(), "daily browser time used up")
+                raise RenderUnavailable("daily browser time used up")
+            retry_after = str(lowered.get("retry-after", "")).strip()
+            self.hold(max(interval, float(retry_after)) if retry_after.isdigit() else interval, "rate limit")
+            raise RenderUnavailable("rate limit")
+        if status in (401, 403):
+            self.hold(RENDER_DENIED_HOLD_SECONDS, "token refused")
+            logger.warning("web_fetch_render_denied", extra={"status": status})
+            raise RenderUnavailable("token refused")
+        html = data.get("result")
+        if status != 200 or not data.get("success") or not isinstance(html, str):
+            raise RenderUnavailable(f"browser API answered HTTP {status}")
+        meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+        page_status = meta.get("status")
+        if isinstance(page_status, int) and page_status >= 400:
+            raise RenderUnavailable(f"the site answered HTTP {page_status}")
+        final_url = meta.get("finalUrl") if isinstance(meta.get("finalUrl"), str) else ""
+        if not final_url.startswith(("http://", "https://")):
+            final_url = url
+        title = meta.get("title") if isinstance(meta.get("title"), str) else ""
+        browser_ms = str(lowered.get("x-browser-ms-used", "")).strip()
+        fields = {"browser_ms": int(browser_ms) if browser_ms.isdigit() else None}
+        return " ".join(title.split())[:200], final_url, html, fields
+
+
+_renderer = BrowserRenderer()
+
+
+def _format_page(title: str, final_url: str, text: str) -> str:
+    limit = max_chars()
+    lines = []
+    if title:
+        lines.append("Page: " + title)
+    lines.append("URL: " + final_url)
+    lines.append(text[:limit])
+    if len(text) > limit:
+        lines.append(f"[Cut off: the first {limit:,} of {len(text):,} characters.]")
+    return "\n".join(lines)
+
+
+async def _rendered_page(url: str) -> Optional[str]:
+    """The page as the browser renders it, or None when the direct download should run."""
+    host = urlsplit(url).hostname
+    started = time.monotonic()
+    try:
+        title, final_url, html, fields = await _renderer.render(url)
+        found_title, text = await asyncio.to_thread(text_from_markup, html, "text/html", final_url)
+        if not text:
+            raise RenderUnavailable("no readable text")
+    except RenderUnavailable as exc:
+        logger.info("web_fetch_render_skipped", extra={"url_host": host, "reason": str(exc)})
+        return None
+    logger.info(
+        "web_fetch_render",
+        extra={
+            **fields,
+            "url_host": host,
+            "text_chars": len(text),
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+        },
+    )
+    return _format_page(title or found_title, final_url, text)
+
+
 async def fetch_page(url: str) -> str:
     """Fetch one page and return the text shown to the model."""
+    check_url(url)
+    if render_backend() == "cloudflare":
+        rendered = await _rendered_page(url)
+        if rendered is not None:
+            return rendered
     timeout = _env_number("WEB_FETCH_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS, 2, 60)
     final_url, content_type, charset, body = await download(url, timeout)
     title, text = await asyncio.to_thread(extract_text, body, content_type, charset, final_url)
     if not text:
         raise FetchRefused("The page has no readable text (it may need JavaScript or a login).")
-    limit = max_chars()
-    shown = text[:limit]
-    lines = []
-    if title:
-        lines.append("Page: " + title)
-    lines.append("URL: " + final_url)
-    lines.append(shown)
-    if len(text) > limit:
-        lines.append(f"[Cut off: the first {limit:,} of {len(text):,} characters.]")
-    return "\n".join(lines)
+    return _format_page(title, final_url, text)
 
 
 FetchFunction = Callable[[str], Awaitable[str]]

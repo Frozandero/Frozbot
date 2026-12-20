@@ -249,6 +249,176 @@ class FetchPageTests(unittest.TestCase):
         self.assertNotIn("Home | About", text)
 
 
+class RenderedFetchTests(unittest.TestCase):
+    """WEB_FETCH_RENDER=cloudflare: browser first, the direct download as fallback."""
+
+    ENV = {
+        "WEB_FETCH_RENDER": "cloudflare",
+        "CLOUDFLARE_API_TOKEN": "token",
+        "CLOUDFLARE_ACCOUNT_ID": "acct",
+    }
+    RENDERED = (
+        "<html><head><title>ignored</title></head><body><div id='app'><article><h1>Live scores</h1><p>"
+        + "Rendered by JavaScript in the browser. " * 12
+        + "</p></article></div></body></html>"
+    )
+
+    def setUp(self):
+        from llm_providers import web_fetch
+
+        self.web_fetch = web_fetch
+        self.now = 1000.0
+        self.requests = []
+        self.downloads = []
+        self.answers = []
+        self.renderer = web_fetch.BrowserRenderer(clock=lambda: self.now)
+
+    def _answer(self, status=200, headers=None, **body):
+        self.answers.append((status, headers or {}, json.dumps(body).encode()))
+
+    def _page(self, html=None, **meta):
+        meta = {"status": 200, "finalUrl": "https://example.com/app", "title": "Scores  today", **meta}
+        self._answer(
+            200, {"X-Browser-Ms-Used": "2400"}, success=True, result=html or self.RENDERED, meta=meta
+        )
+
+    def _fetch(self, url="https://example.com/start", env=None):
+        async def fake_request(endpoint, token, payload, timeout):
+            self.requests.append((endpoint, token, payload))
+            answer = self.answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        async def fake_download(url, timeout):
+            self.downloads.append(url)
+            return url, "text/plain", "utf-8", b"direct download text"
+
+        with patch.dict(os.environ, self.ENV if env is None else env, clear=True), patch.object(
+            self.web_fetch, "render_request", fake_request
+        ), patch.object(self.web_fetch, "download", fake_download), patch.object(
+            self.web_fetch, "_renderer", self.renderer
+        ):
+            return asyncio.run(self.web_fetch.fetch_page(url))
+
+    def test_page_is_rendered_in_the_browser_first(self):
+        self._page()
+        with self.assertLogs("llm_providers.web_fetch", level="INFO") as logs:
+            text = self._fetch()
+        lines = text.split("\n")
+        self.assertEqual(lines[0], "Page: Scores today")
+        self.assertEqual(lines[1], "URL: https://example.com/app")
+        self.assertIn("Rendered by JavaScript in the browser.", text)
+        self.assertEqual(self.downloads, [])
+        endpoint, token, payload = self.requests[0]
+        self.assertEqual(
+            endpoint, "https://api.cloudflare.com/client/v4/accounts/acct/browser-rendering/content"
+        )
+        self.assertEqual(token, "token")
+        self.assertEqual(payload["url"], "https://example.com/start")
+        record = logs.records[-1]
+        self.assertEqual(record.getMessage(), "web_fetch_render")
+        self.assertEqual(record.browser_ms, 2400)
+        self.assertEqual(record.url_host, "example.com")
+
+    def test_own_render_token_wins_over_the_workers_ai_token(self):
+        self._page()
+        self._fetch(env={**self.ENV, "WEB_FETCH_RENDER_API_TOKEN": "render-token"})
+        self.assertEqual(self.requests[0][1], "render-token")
+
+    def test_second_fetch_inside_the_rate_limit_window_downloads_directly(self):
+        self._page()
+        self._fetch()
+        self.now += 4
+        text = self._fetch("https://example.com/second")
+        self.assertEqual(text, "URL: https://example.com/second\ndirect download text")
+        self.assertEqual(len(self.requests), 1)
+        self.now += 6
+        self._page()
+        self.assertIn("Rendered by JavaScript", self._fetch("https://example.com/third"))
+        self.assertEqual(len(self.requests), 2)
+
+    def test_rate_limit_answer_falls_back_and_waits_for_retry_after(self):
+        self._answer(429, {"Retry-After": "30"}, success=False, errors=[{"code": 2001, "message": "Rate limit exceeded"}])
+        with self.assertLogs("llm_providers.web_fetch", level="INFO") as logs:
+            text = self._fetch()
+        self.assertIn("direct download text", text)
+        self.assertEqual(logs.records[0].getMessage(), "web_fetch_render_skipped")
+        self.assertEqual(logs.records[0].reason, "rate limit")
+        self.now += 29
+        self._fetch("https://example.com/again")
+        self.assertEqual(len(self.requests), 1)
+        self.now += 2
+        self._page()
+        self._fetch("https://example.com/later")
+        self.assertEqual(len(self.requests), 2)
+
+    def test_used_up_daily_browser_time_holds_until_the_next_utc_day(self):
+        self._answer(
+            429,
+            success=False,
+            errors=[{"code": 2001, "message": "Unable to create new browser: code: 429: message: Browser time limit exceeded for today"}],
+        )
+        with patch.object(self.web_fetch, "_seconds_to_utc_midnight", lambda: 7200.0):
+            self.assertIn("direct download text", self._fetch())
+        self.assertEqual(self.renderer.hold_reason, "daily browser time used up")
+        self.now += 7100
+        self._fetch("https://example.com/again")
+        self.assertEqual(len(self.requests), 1)
+        self.now += 200
+        self._page()
+        self._fetch("https://example.com/tomorrow")
+        self.assertEqual(len(self.requests), 2)
+
+    def test_refused_token_is_logged_and_not_retried_for_an_hour(self):
+        self._answer(401, success=False, errors=[{"code": 10000, "message": "Authentication error"}])
+        with self.assertLogs("llm_providers.web_fetch", level="WARNING") as logs:
+            self.assertIn("direct download text", self._fetch())
+        self.assertEqual(logs.records[0].getMessage(), "web_fetch_render_denied")
+        self.now += 3500
+        self._fetch("https://example.com/again")
+        self.assertEqual(len(self.requests), 1)
+
+    def test_browser_failures_fall_back_to_the_direct_download(self):
+        cases = [
+            lambda: self._page(status=404),
+            lambda: self._page(html="<html><body><script>boot()</script></body></html>"),
+            lambda: self._answer(422, success=False, errors=[{"code": 2000, "message": "site issue"}]),
+            lambda: self._answer(200, success=True, result=None),
+            lambda: self.answers.append((200, {}, b"not json")),
+            lambda: self.answers.append((200, {}, b"x" * (self.web_fetch.RENDER_MAX_BYTES + 1))),
+            lambda: self.answers.append(asyncio.TimeoutError()),
+            lambda: self.answers.append(OSError("connection reset")),
+        ]
+        for number, prepare in enumerate(cases):
+            with self.subTest(case=number):
+                self.now += 60
+                prepare()
+                text = self._fetch(f"https://example.com/{number}")
+                self.assertEqual(text, f"URL: https://example.com/{number}\ndirect download text")
+        self.assertEqual(len(self.requests), len(cases))
+        self.assertEqual(len(self.downloads), len(cases))
+
+    def test_unusable_final_url_keeps_the_requested_one(self):
+        self._page(finalUrl="about:blank", title=None)
+        lines = self._fetch().split("\n")
+        self.assertEqual(lines[0], "Page: ignored")
+        self.assertEqual(lines[1], "URL: https://example.com/start")
+
+    def test_refused_addresses_never_reach_the_browser(self):
+        for url in ("http://127.0.0.1/", "http://localhost/admin", "https://example.com:8443/", "http://169.254.169.254/"):
+            with self.subTest(url=url), self.assertRaises(self.web_fetch.FetchRefused):
+                self._fetch(url)
+        self.assertEqual(self.requests, [])
+        self.assertEqual(self.downloads, [])
+
+    def test_rendering_is_off_without_the_setting_or_credentials(self):
+        for env in ({}, {"WEB_FETCH_RENDER": "cloudflare"}, {**self.ENV, "WEB_FETCH_RENDER": "off"}):
+            with self.subTest(env=env):
+                self.assertIn("direct download text", self._fetch(env=env))
+        self.assertEqual(self.requests, [])
+
+
 class FetchSessionTests(unittest.TestCase):
     def test_limit_cache_and_refusals(self):
         from llm_providers.web_fetch import MAX_FETCHES, FetchRefused, FetchSession
