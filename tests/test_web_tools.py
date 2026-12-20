@@ -271,7 +271,16 @@ class RenderedFetchTests(unittest.TestCase):
         self.requests = []
         self.downloads = []
         self.answers = []
-        self.renderer = web_fetch.BrowserRenderer(clock=lambda: self.now)
+        self.sleeps = []
+        self.sleep_moves_clock = True
+
+        async def fake_sleep(seconds):
+            self.sleeps.append(seconds)
+            if self.sleep_moves_clock:
+                self.now += seconds
+            await asyncio.sleep(0)
+
+        self.renderer = web_fetch.BrowserRenderer(clock=lambda: self.now, sleep=fake_sleep)
 
     def _answer(self, status=200, headers=None, **body):
         self.answers.append((status, headers or {}, json.dumps(body).encode()))
@@ -326,31 +335,89 @@ class RenderedFetchTests(unittest.TestCase):
         self._fetch(env={**self.ENV, "WEB_FETCH_RENDER_API_TOKEN": "render-token"})
         self.assertEqual(self.requests[0][1], "render-token")
 
-    def test_second_fetch_inside_the_rate_limit_window_downloads_directly(self):
+    def test_second_fetch_inside_the_rate_limit_window_waits_for_its_turn(self):
         self._page()
         self._fetch()
         self.now += 4
-        text = self._fetch("https://example.com/second")
-        self.assertEqual(text, "URL: https://example.com/second\ndirect download text")
-        self.assertEqual(len(self.requests), 1)
-        self.now += 6
         self._page()
-        self.assertIn("Rendered by JavaScript", self._fetch("https://example.com/third"))
+        text = self._fetch("https://example.com/second")
+        self.assertIn("Rendered by JavaScript", text)
+        self.assertEqual(self.sleeps, [6.25])
+        self.assertEqual(self.downloads, [])
         self.assertEqual(len(self.requests), 2)
+        # The slot after the waited one is a full interval later.
+        self.assertEqual(self.renderer.ready_at, 1020.25)
 
-    def test_rate_limit_answer_falls_back_and_waits_for_retry_after(self):
-        self._answer(429, {"Retry-After": "30"}, success=False, errors=[{"code": 2001, "message": "Rate limit exceeded"}])
+    def test_fetch_that_would_wait_too_long_downloads_directly(self):
+        self.sleep_moves_clock = False
+        for _ in range(2):
+            self._page()
+
+        async def fake_request(endpoint, token, payload, timeout):
+            self.requests.append(payload["url"])
+            return self.answers.pop(0)
+
+        async def fake_download(url, timeout):
+            self.downloads.append(url)
+            return url, "text/plain", "utf-8", b"direct download text"
+
+        async def three():
+            return await asyncio.gather(
+                *(self.web_fetch.fetch_page(f"https://example.com/{n}") for n in range(3))
+            )
+
+        with patch.dict(os.environ, self.ENV, clear=True), patch.object(
+            self.web_fetch, "render_request", fake_request
+        ), patch.object(self.web_fetch, "download", fake_download), patch.object(
+            self.web_fetch, "_renderer", self.renderer
+        ):
+            texts = asyncio.run(three())
+        # First: at once. Second: waits 10 s. Third: would wait 20 s, over the 12 s budget.
+        self.assertEqual(self.requests, ["https://example.com/0", "https://example.com/1"])
+        self.assertEqual(self.sleeps, [10.25])
+        self.assertEqual(self.downloads, ["https://example.com/2"])
+        self.assertIn("direct download text", texts[2])
+
+    def test_waiting_can_be_switched_off(self):
+        self._page()
+        self._fetch()
+        self.now += 4
+        text = self._fetch("https://example.com/second", env={**self.ENV, "WEB_FETCH_RENDER_MAX_WAIT_SECONDS": "0"})
+        self.assertEqual(text, "URL: https://example.com/second\ndirect download text")
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual(len(self.requests), 1)
+
+    def test_rate_limit_answer_is_retried_once_after_retry_after(self):
+        self._answer(429, {"Retry-After": "10"}, success=False, errors=[{"code": 2001, "message": "Rate limit exceeded"}])
+        self._page()
+        text = self._fetch()
+        self.assertIn("Rendered by JavaScript", text)
+        self.assertEqual(self.sleeps, [10.25])
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(self.downloads, [])
+
+    def test_second_rate_limit_answer_falls_back_to_the_direct_download(self):
+        for _ in range(2):
+            self._answer(429, {"Retry-After": "5"}, success=False, errors=[{"code": 2001, "message": "Rate limit exceeded"}])
         with self.assertLogs("llm_providers.web_fetch", level="INFO") as logs:
             text = self._fetch()
         self.assertIn("direct download text", text)
         self.assertEqual(logs.records[0].getMessage(), "web_fetch_render_skipped")
         self.assertEqual(logs.records[0].reason, "rate limit")
-        self.now += 29
-        self._fetch("https://example.com/again")
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(len(self.sleeps), 1)
+
+    def test_long_retry_after_is_not_waited_for(self):
+        self._answer(429, {"Retry-After": "30"}, success=False, errors=[{"code": 2001, "message": "Rate limit exceeded"}])
+        self.assertIn("direct download text", self._fetch())
+        self.assertEqual(self.sleeps, [])
+        self.now += 10
+        self.assertIn("direct download text", self._fetch("https://example.com/again"))
         self.assertEqual(len(self.requests), 1)
-        self.now += 2
+        self.now += 15
         self._page()
-        self._fetch("https://example.com/later")
+        self.assertIn("Rendered by JavaScript", self._fetch("https://example.com/later"))
+        self.assertEqual(self.sleeps, [5.25])
         self.assertEqual(len(self.requests), 2)
 
     def test_used_up_daily_browser_time_holds_until_the_next_utc_day(self):
@@ -362,10 +429,11 @@ class RenderedFetchTests(unittest.TestCase):
         with patch.object(self.web_fetch, "_seconds_to_utc_midnight", lambda: 7200.0):
             self.assertIn("direct download text", self._fetch())
         self.assertEqual(self.renderer.hold_reason, "daily browser time used up")
-        self.now += 7100
+        self.now += 7195
         self._fetch("https://example.com/again")
         self.assertEqual(len(self.requests), 1)
-        self.now += 200
+        self.assertEqual(self.sleeps, [])
+        self.now += 10
         self._page()
         self._fetch("https://example.com/tomorrow")
         self.assertEqual(len(self.requests), 2)
@@ -375,9 +443,10 @@ class RenderedFetchTests(unittest.TestCase):
         with self.assertLogs("llm_providers.web_fetch", level="WARNING") as logs:
             self.assertIn("direct download text", self._fetch())
         self.assertEqual(logs.records[0].getMessage(), "web_fetch_render_denied")
-        self.now += 3500
+        self.now += 3595
         self._fetch("https://example.com/again")
         self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.sleeps, [])
 
     def test_browser_failures_fall_back_to_the_direct_download(self):
         cases = [

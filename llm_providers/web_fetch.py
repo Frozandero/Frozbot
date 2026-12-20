@@ -18,8 +18,10 @@ With WEB_FETCH_RENDER=cloudflare the page is first loaded in a headless browser
 on Cloudflare's network (Browser Run "content" quick action), so pages that
 build their content with JavaScript are readable. The browser runs at
 Cloudflare, never on this host, and the URL still has to pass check_url. The
-direct download above is the fallback whenever the browser is rate limited,
-out of its daily allowance, refused or fails.
+direct download above is the fallback whenever the browser is out of its
+daily allowance, refused or fails. A fetch that meets the request-rate limit
+waits for its turn in the browser (WEB_FETCH_RENDER_MAX_WAIT_SECONDS in total,
+one retry after a 429) and only then falls back.
 """
 
 import asyncio
@@ -53,6 +55,10 @@ DEFAULT_RENDER_TIMEOUT_SECONDS = 20.0
 RENDER_NAVIGATION_TIMEOUT_MS = 10000
 RENDER_MAX_BYTES = 8_000_000
 RENDER_DENIED_HOLD_SECONDS = 3600.0
+# A fetch that meets the request-rate limit waits this long in total for its
+# turn in the browser before it uses the direct download instead.
+DEFAULT_RENDER_MAX_WAIT_SECONDS = 12.0
+RENDER_ATTEMPTS = 2
 REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 HTML_TYPES = ("text/html", "application/xhtml+xml")
 OTHER_TEXT_TYPES = (
@@ -334,6 +340,14 @@ async def render_request(endpoint: str, token: str, payload: dict, timeout: floa
             return response.status, dict(response.headers), b"".join(chunks)
 
 
+class _RateLimited(Exception):
+    """The browser API answered 429 for its request rate; `delay` is in seconds."""
+
+    def __init__(self, delay: float):
+        super().__init__("rate limit")
+        self.delay = delay
+
+
 class BrowserRenderer:
     """Loads pages in Cloudflare's headless browser, within the plan's limits.
 
@@ -341,12 +355,25 @@ class BrowserRenderer:
     sent: one request per WEB_FETCH_RENDER_INTERVAL_SECONDS, longer after a 429,
     until the next UTC day once the daily browser time is used up, and an hour
     when the token is refused.
+
+    A fetch that meets the request-rate limit waits for its turn and tries the
+    browser (again), as long as its waiting stays within
+    WEB_FETCH_RENDER_MAX_WAIT_SECONDS. The other holds are not waited for.
     """
 
-    def __init__(self, clock: Callable[[], float] = time.monotonic):
+    RATE_LIMIT = "rate limit"
+    # Sent a moment after the slot opens, so the request is not early by jitter.
+    SLOT_MARGIN_SECONDS = 0.25
+
+    def __init__(
+        self,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ):
         self.clock = clock
+        self.sleep = sleep
         self.ready_at = 0.0
-        self.hold_reason = "rate limit"
+        self.hold_reason = self.RATE_LIMIT
 
     def hold(self, seconds: float, reason: str) -> None:
         until = self.clock() + seconds
@@ -354,21 +381,55 @@ class BrowserRenderer:
             self.ready_at = until
             self.hold_reason = reason
 
+    async def _take_slot(self, interval: float, wait_budget: float) -> float:
+        """Wait for this request's turn; returns the seconds waited."""
+        wait = self.ready_at - self.clock()
+        if wait <= 0:
+            wait = 0.0
+        elif self.hold_reason != self.RATE_LIMIT:
+            raise RenderUnavailable(self.hold_reason)
+        elif wait + self.SLOT_MARGIN_SECONDS > wait_budget:
+            raise RenderUnavailable(self.RATE_LIMIT)
+        else:
+            wait += self.SLOT_MARGIN_SECONDS
+        # Reserved before waiting or sending, so fetches that arrive meanwhile
+        # queue behind this one (or go to the direct download).
+        self.ready_at = self.clock() + wait + interval
+        self.hold_reason = self.RATE_LIMIT
+        if wait:
+            await self.sleep(wait)
+            if self.hold_reason != self.RATE_LIMIT:
+                raise RenderUnavailable(self.hold_reason)
+        return wait
+
     async def render(self, url: str) -> tuple[str, str, str, dict]:
         """Return (title, final_url, html, log_fields) or raise RenderUnavailable."""
         token = os.getenv("WEB_FETCH_RENDER_API_TOKEN") or os.getenv("CLOUDFLARE_API_TOKEN") or ""
         account_id = os.getenv("CLOUDFLARE_ACCOUNT_ID") or ""
         if not token or not account_id:
             raise RenderUnavailable("no Cloudflare credentials")
-        if self.clock() < self.ready_at:
-            raise RenderUnavailable(self.hold_reason)
         interval = _env_number(
             "WEB_FETCH_RENDER_INTERVAL_SECONDS", DEFAULT_RENDER_INTERVAL_SECONDS, 0, 3600
         )
-        # Reserved before the request is sent, so a second fetch that arrives
-        # while this one is loading goes straight to the direct download.
-        self.hold(interval, "rate limit")
+        budget = _env_number(
+            "WEB_FETCH_RENDER_MAX_WAIT_SECONDS", DEFAULT_RENDER_MAX_WAIT_SECONDS, 0, 120
+        )
         timeout = _env_number("WEB_FETCH_RENDER_TIMEOUT_SECONDS", DEFAULT_RENDER_TIMEOUT_SECONDS, 5, 60)
+        endpoint = RENDER_API.format(account_id=account_id)
+        waited = 0.0
+        for attempt in range(RENDER_ATTEMPTS):
+            waited += await self._take_slot(interval, budget - waited)
+            try:
+                title, final_url, html, fields = await self._request(endpoint, token, url, timeout)
+            except _RateLimited as limited:
+                self.hold(max(interval, limited.delay), self.RATE_LIMIT)
+                if attempt + 1 == RENDER_ATTEMPTS:
+                    raise RenderUnavailable(self.RATE_LIMIT) from None
+                continue
+            return title, final_url, html, {**fields, "waited_ms": int(waited * 1000)}
+        raise RenderUnavailable(self.RATE_LIMIT)
+
+    async def _request(self, endpoint: str, token: str, url: str, timeout: float) -> tuple[str, str, str, dict]:
         payload = {
             "url": url,
             "gotoOptions": {"waitUntil": "networkidle2", "timeout": RENDER_NAVIGATION_TIMEOUT_MS},
@@ -377,9 +438,7 @@ class BrowserRenderer:
             "rejectResourceTypes": ["image", "media", "font"],
         }
         try:
-            status, headers, body = await render_request(
-                RENDER_API.format(account_id=account_id), token, payload, timeout
-            )
+            status, headers, body = await render_request(endpoint, token, payload, timeout)
         except asyncio.TimeoutError:
             raise RenderUnavailable("browser timeout") from None
         except Exception as exc:
@@ -401,8 +460,7 @@ class BrowserRenderer:
                 self.hold(_seconds_to_utc_midnight(), "daily browser time used up")
                 raise RenderUnavailable("daily browser time used up")
             retry_after = str(lowered.get("retry-after", "")).strip()
-            self.hold(max(interval, float(retry_after)) if retry_after.isdigit() else interval, "rate limit")
-            raise RenderUnavailable("rate limit")
+            raise _RateLimited(float(retry_after) if retry_after.isdigit() else 0.0)
         if status in (401, 403):
             self.hold(RENDER_DENIED_HOLD_SECONDS, "token refused")
             logger.warning("web_fetch_render_denied", extra={"status": status})
@@ -423,8 +481,7 @@ class BrowserRenderer:
             browser_ms = int(float(lowered.get("x-browser-ms-used", "")))
         except (TypeError, ValueError):
             browser_ms = None
-        fields = {"browser_ms": browser_ms}
-        return " ".join(title.split())[:200], final_url, html, fields
+        return " ".join(title.split())[:200], final_url, html, {"browser_ms": browser_ms}
 
 
 _renderer = BrowserRenderer()
